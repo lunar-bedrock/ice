@@ -19,9 +19,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pion/ice/v4/internal/fakenet"
+	"github.com/pion/ice/v5/internal/fakenet"
 	"github.com/pion/logging"
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 	"github.com/pion/transport/v5"
 	"github.com/pion/transport/v5/test"
 	"github.com/pion/transport/v5/vnet"
@@ -76,7 +76,8 @@ func TestUDPMux(t *testing.T) {
 		t.Run(subTest.name, func(t *testing.T) {
 			conn, err := muxNet.ListenUDP(subTest.network, &net.UDPAddr{IP: subTest.listenIP})
 			require.NoError(t, err)
-			udpMux := NewUDPMuxDefault(UDPMuxParams{UDPConn: conn, Net: muxNet})
+			udpMux, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: conn, Net: muxNet})
+			require.NoError(t, err)
 
 			defer func() {
 				_ = udpMux.Close()
@@ -105,6 +106,13 @@ func TestUDPMux(t *testing.T) {
 	}
 }
 
+func TestUDPMux_NilUDPConn(t *testing.T) {
+	udpMux, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: nil})
+
+	require.Nil(t, udpMux)
+	require.ErrorIs(t, err, errNilUDPMuxParamsUDPConn)
+}
+
 func TestUDPMuxOnUnhandledPacket(t *testing.T) {
 	defer test.CheckRoutines(t)()
 	defer test.TimeOut(10 * time.Second).Stop()
@@ -118,12 +126,13 @@ func TestUDPMuxOnUnhandledPacket(t *testing.T) {
 	udpConn, err := net.ListenUDP(udp4, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
 
-	mux := NewUDPMuxDefault(UDPMuxParams{
+	mux, err := NewUDPMuxDefault(UDPMuxParams{
 		UDPConn: udpConn,
 		OnUnhandledPacket: func(data []byte, addr netip.AddrPort) {
 			dropped <- droppedPacket{data: append([]byte(nil), data...), addr: addr}
 		},
 	})
+	require.NoError(t, err)
 	defer func() {
 		_ = mux.Close()
 		_ = udpConn.Close()
@@ -168,18 +177,16 @@ func testMuxConnection(t *testing.T, udpMux *UDPMuxDefault, networkNet transport
 func testMuxConnectionPair(t *testing.T, pktConn net.PacketConn, remoteConn transport.UDPConn, ufrag string) {
 	t.Helper()
 
-	// Initial messages are dropped
-	_, err := remoteConn.Write([]byte("dropped bytes"))
-	require.NoError(t, err)
-	// Wait for packet to be consumed
-	time.Sleep(time.Millisecond)
+	deadline := time.Now().Add(5 * time.Second)
+	require.NoError(t, pktConn.SetReadDeadline(deadline))
+	require.NoError(t, remoteConn.SetReadDeadline(deadline))
 
 	// Write out to establish connection
 	msg := stun.New()
 	msg.Type = stun.MessageType{Method: stun.MethodBinding, Class: stun.ClassRequest}
 	msg.Add(stun.AttrUsername, []byte(ufrag+":otherufrag"))
 	msg.Encode()
-	_, err = pktConn.WriteTo(msg.Raw, remoteConn.LocalAddr())
+	_, err := pktConn.WriteTo(msg.Raw, remoteConn.LocalAddr())
 	require.NoError(t, err)
 
 	// Ensure received
@@ -188,52 +195,9 @@ func testMuxConnectionPair(t *testing.T, pktConn net.PacketConn, remoteConn tran
 	require.NoError(t, err)
 	require.Equal(t, msg.Raw, buf[:n])
 
-	// Start writing packets through mux
+	// Complete each round trip before sending the next packet..
 	targetSize := 1 * 1024 * 1024
-	readDone := make(chan struct{}, 1)
-	remoteReadDone := make(chan struct{}, 1)
-
-	// Read packets from the muxed side
-	go func() {
-		defer func() {
-			t.Logf("closing read chan for: %s", ufrag)
-			close(readDone)
-		}()
-		readBuf := make([]byte, receiveMTU)
-		nextSeq := uint32(0)
-		for read := 0; read < targetSize; {
-			n, _, err := pktConn.ReadFrom(readBuf)
-			require.NoError(t, err)
-			require.Equal(t, receiveMTU, n)
-
-			verifyPacket(t, readBuf[:n], nextSeq)
-
-			// Write it back to sender
-			_, err = pktConn.WriteTo(readBuf[:n], remoteConn.LocalAddr())
-			require.NoError(t, err)
-
-			read += n
-			nextSeq++
-		}
-	}()
-
-	go func() {
-		defer func() {
-			close(remoteReadDone)
-		}()
-		readBuf := make([]byte, receiveMTU)
-		nextSeq := uint32(0)
-		for read := 0; read < targetSize; {
-			n, _, err := remoteConn.ReadFrom(readBuf)
-			require.NoError(t, err)
-			require.Equal(t, receiveMTU, n)
-
-			verifyPacket(t, readBuf[:n], nextSeq)
-
-			read += n
-			nextSeq++
-		}
-	}()
+	readBuf := make([]byte, receiveMTU)
 
 	sequence := 0
 	for written := 0; written < targetSize; {
@@ -250,14 +214,22 @@ func testMuxConnectionPair(t *testing.T, pktConn net.PacketConn, remoteConn tran
 		_, err = remoteConn.Write(buf)
 		require.NoError(t, err)
 
+		n, _, err := pktConn.ReadFrom(readBuf)
+		require.NoError(t, err)
+		require.Equal(t, receiveMTU, n)
+		verifyPacket(t, readBuf[:n], uint32(sequence)) //nolint:gosec // G115
+
+		_, err = pktConn.WriteTo(readBuf[:n], remoteConn.LocalAddr())
+		require.NoError(t, err)
+
+		n, err = remoteConn.Read(readBuf)
+		require.NoError(t, err)
+		require.Equal(t, receiveMTU, n)
+		verifyPacket(t, readBuf[:n], uint32(sequence)) //nolint:gosec // G115
+
 		written += len(buf)
 		sequence++
-
-		time.Sleep(time.Millisecond)
 	}
-
-	<-readDone
-	<-remoteReadDone
 }
 
 func verifyPacket(t *testing.T, b []byte, nextSeq uint32) {
@@ -271,7 +243,7 @@ func verifyPacket(t *testing.T, b []byte, nextSeq uint32) {
 
 func TestUDPMux_Agent_Restart(t *testing.T) {
 	oneSecond := time.Second
-	connA, connB := pipe(t, &AgentConfig{DisconnectedTimeout: &oneSecond, FailedTimeout: &oneSecond})
+	connA, connB := pipe(t, []AgentOption{WithDisconnectedTimeout(oneSecond), WithFailedTimeout(oneSecond)})
 	defer closePipe(t, connA, connB)
 
 	aNotifier, aConnected := onConnected()
@@ -280,22 +252,16 @@ func TestUDPMux_Agent_Restart(t *testing.T) {
 	bNotifier, bConnected := onConnected()
 	require.NoError(t, connB.agent.OnConnectionStateChange(bNotifier))
 
-	// Maintain Credentials across restarts
+	// Restart with new credentials and re-signal.
+	restart := []GatherOption{WithLocalCredentials("", "")}
+	gatherAndExchangeCandidates(t, connA.agent, connB.agent, restart, restart)
 	ufragA, pwdA, err := connA.agent.GetLocalUserCredentials()
 	require.NoError(t, err)
-
 	ufragB, pwdB, err := connB.agent.GetLocalUserCredentials()
 	require.NoError(t, err)
 
-	require.NoError(t, err)
-
-	// Restart and Re-Signal
-	require.NoError(t, connA.agent.Restart(ufragA, pwdA))
-	require.NoError(t, connB.agent.Restart(ufragB, pwdB))
-
 	require.NoError(t, connA.agent.SetRemoteCredentials(ufragB, pwdB))
 	require.NoError(t, connB.agent.SetRemoteCredentials(ufragA, pwdA))
-	gatherAndExchangeCandidates(t, connA.agent, connB.agent)
 
 	// Wait until both have gone back to connected
 	<-aConnected
@@ -590,7 +556,8 @@ func TestNewUDPMuxDefault_LocalAddrNotUDPAddr(t *testing.T) {
 
 	pc := &fakenet.PacketConn{Conn: c1}
 
-	mux := NewUDPMuxDefault(UDPMuxParams{Logger: logging.NewDefaultLoggerFactory().NewLogger("ice"), UDPConn: pc})
+	mux, err := NewUDPMuxDefault(UDPMuxParams{Logger: logging.NewDefaultLoggerFactory().NewLogger("ice"), UDPConn: pc})
+	require.NoError(t, err)
 	require.NotNil(t, mux)
 
 	defer func() { _ = mux.Close() }()
@@ -606,7 +573,8 @@ func TestUDPMuxDefault_GetConn_InvalidAddress(t *testing.T) {
 	connA, err := net.ListenUDP(udp, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
 
-	udpMux := NewUDPMuxDefault(UDPMuxParams{Logger: nil, UDPConn: connA})
+	udpMux, err := NewUDPMuxDefault(UDPMuxParams{Logger: nil, UDPConn: connA})
+	require.NoError(t, err)
 	defer func() {
 		_ = udpMux.Close()
 		_ = connA.Close()
@@ -626,7 +594,8 @@ func TestUDPMuxDefault_registerConnForAddress_ClosedMuxEarlyReturn(t *testing.T)
 
 	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
-	udpMux := NewUDPMuxDefault(UDPMuxParams{UDPConn: udp})
+	udpMux, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: udp})
+	require.NoError(t, err)
 
 	require.NoError(t, udpMux.Close())
 	_ = udp.Close()
@@ -648,7 +617,8 @@ func TestUDPMuxDefault_registerConnForAddress_ReplacesExisting(t *testing.T) {
 
 	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
-	udpMux := NewUDPMuxDefault(UDPMuxParams{UDPConn: udp})
+	udpMux, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: udp})
+	require.NoError(t, err)
 	defer func() {
 		_ = udpMux.Close()
 		_ = udp.Close()
@@ -786,7 +756,8 @@ func TestUDPMuxDefault_abortWriteBlocksNewWritesUntilDeadlineCleared(t *testing.
 	defer test.CheckRoutines(t)()
 
 	pc := newBlockingDeadlinePacketConn()
-	mux := NewUDPMuxDefault(UDPMuxParams{UDPConn: pc})
+	mux, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: pc})
+	require.NoError(t, err)
 	defer func() {
 		_ = mux.Close()
 	}()
@@ -892,7 +863,8 @@ func TestUDPMux_connWorker_AddrNotUDP(t *testing.T) {
 	}()
 
 	pc := &fakenet.PacketConn{Conn: c1}
-	mux := NewUDPMuxDefault(UDPMuxParams{UDPConn: pc})
+	mux, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: pc})
+	require.NoError(t, err)
 	require.NotNil(t, mux)
 	defer func() {
 		_ = mux.Close()
@@ -907,7 +879,8 @@ func TestUDPMux_connWorker_ReadError_Timeout(t *testing.T) {
 
 	c1, c2 := net.Pipe()
 	pc := &fakenet.PacketConn{Conn: c1}
-	mux := NewUDPMuxDefault(UDPMuxParams{UDPConn: pc})
+	mux, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: pc})
+	require.NoError(t, err)
 	require.NotNil(t, mux)
 
 	_ = pc.SetReadDeadline(time.Unix(0, 0))
@@ -931,7 +904,8 @@ func TestUDPMux_connWorker_InvalidSrcIP(t *testing.T) {
 			{data: []byte{1}, addr: remote, err: nil},
 		},
 	}
-	mux := NewUDPMuxDefault(UDPMuxParams{UDPConn: pc})
+	mux, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: pc})
+	require.NoError(t, err)
 	require.NotNil(t, mux)
 	defer func() { _ = mux.Close() }()
 
@@ -955,7 +929,8 @@ func TestUDPMux_connWorker_STUNDecodeError(t *testing.T) {
 			{data: nil, addr: remote, err: errIoEOF}, // exit loop
 		},
 	}
-	mux := NewUDPMuxDefault(UDPMuxParams{UDPConn: pc})
+	mux, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: pc})
+	require.NoError(t, err)
 	require.NotNil(t, mux)
 	_ = mux.Close()
 }
@@ -979,7 +954,8 @@ func TestUDPMux_connWorker_STUNNoUsername(t *testing.T) {
 			{data: nil, addr: remote, err: errIoEOF},                     // exit loop
 		},
 	}
-	mux := NewUDPMuxDefault(UDPMuxParams{UDPConn: pc})
+	mux, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: pc})
+	require.NoError(t, err)
 	require.NotNil(t, mux)
 	_ = mux.Close()
 }
@@ -987,29 +963,32 @@ func TestUDPMux_connWorker_STUNNoUsername(t *testing.T) {
 func TestUDPMux_connWorker_WritePacketError(t *testing.T) {
 	defer test.CheckRoutines(t)()
 
-	local := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 7003}
 	remote := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 7), Port: 5555}
-	payload := []byte("0123456789ABCDEF")
 
 	pc := &scriptedUDPPC{
-		local: local,
+		local: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 7003},
 		seq: []struct {
 			data []byte
 			addr net.Addr
 			err  error
 		}{
-			{data: payload, addr: remote, err: nil},
+			{data: []byte("0123456789ABCDEF"), addr: remote, err: nil},
 			{data: nil, addr: remote, err: errIoEOF}, // exit loop
 		},
 	}
-	mux := NewUDPMuxDefault(UDPMuxParams{UDPConn: pc})
+	mux := newUDPMuxDefault(UDPMuxParams{UDPConn: pc})
 	require.NotNil(t, mux)
 	defer func() {
 		_ = mux.Close()
 	}()
 
 	// shrink pool to force io.ErrShortBuffer in writePacket
-	mux.bufferPool = &sync.Pool{New: func() any { return newBufferHolder(8) }}
+	shortBufferUsed := false
+	mux.bufferPool = &sync.Pool{New: func() any {
+		shortBufferUsed = true
+
+		return newBufferHolder(8)
+	}}
 
 	// make connWorker route to new conn.
 	c, err := mux.GetConn("ufragX", mux.LocalAddr())
@@ -1018,13 +997,11 @@ func TestUDPMux_connWorker_WritePacketError(t *testing.T) {
 		_ = c.Close()
 	}()
 
-	ipport := canonicalAddrPort(remote.AddrPort())
-
-	cInner, ok := c.(*sharedPacketConn)
-	require.True(t, ok, "expected *sharedPacketConn from UDPMuxDefault.GetConn")
-	muxedConn, ok := cInner.underlying.(*udpMuxedConn)
-	require.True(t, ok, "expected sharedPacketConn to wrap *udpMuxedConn")
-	mux.registerConnForAddress(muxedConn, ipport)
+	muxedConn, ok := mux.getConn("ufragX", false)
+	require.True(t, ok)
+	mux.registerConnForAddress(muxedConn, canonicalAddrPort(remote.AddrPort()))
+	mux.connWorker()
+	require.True(t, shortBufferUsed, "worker must attempt to buffer the routed packet")
 }
 
 // Two GetConn calls with the same ufrag/network must return distinct wrappers
@@ -1037,7 +1014,8 @@ func TestUDPMux_GetConn_SharedRefcount(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = udpConn.Close() }()
 
-	mux := NewUDPMuxDefault(UDPMuxParams{UDPConn: udpConn})
+	mux, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: udpConn})
+	require.NoError(t, err)
 	defer func() { _ = mux.Close() }()
 
 	addr := mux.LocalAddr()
@@ -1080,7 +1058,8 @@ func TestUDPMux_AddrPortReadWrite(t *testing.T) {
 	udpConn, err := net.ListenUDP(udp4, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
 
-	mux := NewUDPMuxDefault(UDPMuxParams{UDPConn: udpConn})
+	mux, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: udpConn})
+	require.NoError(t, err)
 	defer func() {
 		_ = mux.Close()
 		_ = udpConn.Close()
@@ -1136,7 +1115,8 @@ func TestUDPMuxGetConnAddrPortCapability(t *testing.T) {
 		udpConn, err := net.ListenUDP(udp4, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		require.NoError(t, err)
 		pc := &embeddingUDPConnWrapper{UDPConn: udpConn}
-		mux := NewUDPMuxDefault(UDPMuxParams{UDPConn: pc})
+		mux, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: pc})
+		require.NoError(t, err)
 		defer func() { _ = mux.Close() }()
 
 		conn, err := mux.GetConn("ufrag", mux.LocalAddr())
@@ -1152,7 +1132,8 @@ func TestUDPMuxGetConnAddrPortCapability(t *testing.T) {
 	t.Run("UDPConn supports AddrPort I/O", func(t *testing.T) {
 		udpConn, err := net.ListenUDP(udp4, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		require.NoError(t, err)
-		mux := NewUDPMuxDefault(UDPMuxParams{UDPConn: udpConn})
+		mux, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: udpConn})
+		require.NoError(t, err)
 		defer func() {
 			_ = mux.Close()
 			_ = udpConn.Close()
@@ -1210,7 +1191,8 @@ func TestUDPMuxDefault_GetListenAddresses_ReflectsInterfaceChanges(t *testing.T)
 	ip1 := net.IPv4(10, 0, 0, 1).To4()
 	mn := &mutableNet{ifaces: []*transport.Interface{makeIface("eth0", ip1)}}
 
-	mux := NewUDPMuxDefault(UDPMuxParams{Logger: nil, UDPConn: conn, Net: mn})
+	mux, err := NewUDPMuxDefault(UDPMuxParams{Logger: nil, UDPConn: conn, Net: mn})
+	require.NoError(t, err)
 	require.NotNil(t, mux)
 	defer func() { _ = mux.Close() }()
 
@@ -1242,7 +1224,8 @@ func TestNewUDPMuxDefault_UnspecifiedAddr_AutoInitNet(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = conn.Close() }()
 
-	mux := NewUDPMuxDefault(UDPMuxParams{Logger: nil, UDPConn: conn, Net: nil})
+	mux, err := NewUDPMuxDefault(UDPMuxParams{Logger: nil, UDPConn: conn, Net: nil})
+	require.NoError(t, err)
 	require.NotNil(t, mux)
 	defer func() { _ = mux.Close() }()
 

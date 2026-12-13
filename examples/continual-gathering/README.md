@@ -1,72 +1,43 @@
 # Continual Gathering Example
 
-This example demonstrates the `ContinualGatheringPolicy` feature in Pion ICE, which allows agents to continuously discover network candidates throughout a connection's lifetime.
+This example uses [`github.com/pion/transport/v5/netchange.Detector`](https://github.com/pion/transport/blob/main/netchange/detector.go) as the ICE
+agent's network implementation through `ice.WithNet(detector)`.
 
-## Overview
-
-Traditional ICE gathering (`GatherOnce`) collects candidates once at startup and stops. This can be problematic when:
-
-- Users switch between WiFi and cellular networks
-- Network interfaces are added/removed
-- Moving between access points ("walk-out-the-door" problem)
-
-With `GatherContinually`, the agent monitors for network changes and automatically discovers new candidates, enabling seamless connectivity transitions.
+The application calls `detector.Check(ctx)` in a loop. The first call reports the
+initial interfaces immediately. Subsequent calls wait for interface or address
+changes and refresh the detector's internal network. After each successful check,
+the application calls `agent.Gather` to gather candidates.
 
 ## Usage
 
-```bash
-# Traditional gathering (stops after initial collection)
-go run main.go -mode once
+Run from the repository root:
 
-# Continual gathering (monitors for network changes)
-go run main.go -mode continually -interval 2s
+```bash
+go run ./examples/continual-gathering
+go run ./examples/continual-gathering -mode continually -interval 2s
+go run ./examples/continual-gathering -mode once
 ```
+
+`-interval` sets the refresh timeout for native notifications and the polling
+interval on platforms without native notifications. Native notifications can
+trigger a check sooner. Checks keep waiting when a refresh finds no changes.
+`-mode once` exits after the initial gathering pass. Ctrl+C stops continual mode.
 
 ## Testing
 
-While running in continual mode, try:
+While running in continual mode, connect or disconnect a network adapter, or
+add an IP address. The example prints the changes and gathers again.
 
-- Connecting/disconnecting WiFi
-- Enabling/disabling network adapters
-- Switching between networks
-
-New candidates will be discovered and reported automatically!
-
-### Testing with Virtual Network Adapters (Linux)
-
-You can easily test the continual gathering by creating/removing virtual network adapters:
+On Linux, you can add a dummy interface in another terminal:
 
 ```bash
-# Create a virtual network adapter with an IP address
-sudo ip link add veth0 type veth peer name veth1
-sudo ip addr add 10.0.0.1/24 dev veth0
-sudo ip link set veth0 up
-
-# Wait a few seconds, then check the example output
-# You should see new candidates for 10.0.0.1
-
-# Remove the virtual adapter
-sudo ip link delete veth0
-
-# The removed interface will be detected and logged
-```
-
-Alternative using dummy interface:
-```bash
-# Create a dummy interface (simpler, no peer needed)
 sudo ip link add dummy0 type dummy
 sudo ip addr add 192.168.100.1/24 dev dummy0
 sudo ip link set dummy0 up
-
-# Remove it
-sudo ip link delete dummy0
 ```
 
-You can also change IP addresses on existing interfaces:
-```bash
-# Add a secondary IP to an existing interface
-sudo ip addr add 172.16.0.1/24 dev eth0
+After the new candidate appears, remove the interface:
 
-# Remove it
-sudo ip addr del 172.16.0.1/24 dev eth0
+```bash
+sudo ip link delete dummy0
 ```

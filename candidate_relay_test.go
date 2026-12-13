@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 	"github.com/pion/transport/v5/test"
-	"github.com/pion/turn/v5"
+	"github.com/pion/turn/v6"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,11 +35,12 @@ func TestRelayOnlyConnection(t *testing.T) {
 	defer func() {
 		require.NoError(t, server.Close())
 	}()
+	cfgGatherOptions := []GatherOption{WithNetworkTypes(supportedNetworkTypes()), WithURLs([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Host: localhostIPStr + "", Username: "username", Password: "password", Port: serverPort, Proto: stun.ProtoTypeUDP}}), WithCandidateTypes([]CandidateType{CandidateTypeRelay})}
+	cfg := []AgentOption{}
 
-	cfg := &AgentConfig{NetworkTypes: supportedNetworkTypes(), Urls: []*stun.URI{{Scheme: stun.SchemeTypeTURN, Host: localhostIPStr + "", Username: "username", Password: "password", Port: serverPort, Proto: stun.ProtoTypeUDP}}, CandidateTypes: []CandidateType{CandidateTypeRelay}}
-
-	aAgent, err := NewAgent(cfg)
+	aAgent, err := NewAgent(cfg...)
 	require.NoError(t, err)
+
 	defer func() {
 		require.NoError(t, aAgent.Close())
 	}()
@@ -47,8 +48,9 @@ func TestRelayOnlyConnection(t *testing.T) {
 	aNotifier, aConnected := onConnected()
 	require.NoError(t, aAgent.OnConnectionStateChange(aNotifier))
 
-	bAgent, err := NewAgent(cfg)
+	bAgent, err := NewAgent(cfg...)
 	require.NoError(t, err)
+
 	defer func() {
 		require.NoError(t, bAgent.Close())
 	}()
@@ -56,7 +58,7 @@ func TestRelayOnlyConnection(t *testing.T) {
 	bNotifier, bConnected := onConnected()
 	require.NoError(t, bAgent.OnConnectionStateChange(bNotifier))
 
-	connect(t, aAgent, bAgent)
+	connect(t, aAgent, bAgent, cfgGatherOptions, cfgGatherOptions)
 	<-aConnected
 	<-bConnected
 }

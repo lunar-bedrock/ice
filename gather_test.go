@@ -16,7 +16,6 @@ import (
 	"net/url"
 	"runtime"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,13 +24,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pion/dtls/v3"
-	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
+	"github.com/pion/dtls/v4"
+	"github.com/pion/dtls/v4/pkg/crypto/selfsign"
 	"github.com/pion/logging"
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 	transport "github.com/pion/transport/v5"
 	"github.com/pion/transport/v5/test"
-	"github.com/pion/turn/v5"
+	"github.com/pion/transport/v5/vnet"
+	"github.com/pion/turn/v6"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/proxy"
@@ -86,13 +86,13 @@ func TestEffectiveURLProtoType(t *testing.T) {
 }
 
 func TestListenUDP(t *testing.T) {
-	agent, err := NewAgent(&AgentConfig{})
+	agent, err := NewAgent()
 	require.NoError(t, err)
 	defer func() {
 		require.NoError(t, agent.Close())
 	}()
 
-	_, localAddrs, err := localInterfaces(agent.net, agent.interfaceFilter, agent.ipFilter, []NetworkType{NetworkTypeUDP4}, false)
+	_, localAddrs, err := localInterfaces(agent.net, agent.interfaceFilter, agent.hostIPFilter(), []NetworkType{NetworkTypeUDP4}, false)
 	require.NotEqual(t, len(localAddrs), 0, "localInterfaces found no interfaces, unable to test")
 	require.NoError(t, err)
 
@@ -101,17 +101,19 @@ func TestListenUDP(t *testing.T) {
 	conn, err := listenUDPInPortRange(agent.net, agent.log, 0, 0, udp, &net.UDPAddr{IP: ip, Port: 0})
 	require.NoError(t, err, "listenUDP error with no port restriction")
 	require.NotNil(t, conn, "listenUDP error with no port restriction return a nil conn")
+	require.NoError(t, conn.Close())
 
 	_, err = listenUDPInPortRange(agent.net, agent.log, 4999, 5000, udp, &net.UDPAddr{IP: ip, Port: 0})
-	require.Equal(t, err, ErrPort, "listenUDP with invalid port range did not return ErrPort")
+	require.ErrorIs(t, err, ErrPort, "listenUDP with invalid port range did not return ErrPort")
 
-	conn, err = listenUDPInPortRange(agent.net, agent.log, 5000, 5000, udp, &net.UDPAddr{IP: ip, Port: 0})
-	require.NoError(t, err, "listenUDP error with no port restriction")
-	require.NotNil(t, conn, "listenUDP error with no port restriction return a nil conn")
-
-	_, port, err := net.SplitHostPort(conn.LocalAddr().String())
+	fixedConn, err := listenUDPInPortRange(agent.net, agent.log, 5000, 5000, udp, &net.UDPAddr{IP: ip, Port: 0})
 	require.NoError(t, err)
-	require.Equal(t, port, "5000", "listenUDP with port restriction of 5000 listened on incorrect port")
+	require.NotNil(t, fixedConn)
+	t.Cleanup(func() { require.NoError(t, fixedConn.Close()) })
+
+	_, port, err := net.SplitHostPort(fixedConn.LocalAddr().String())
+	require.NoError(t, err)
+	require.Equal(t, "5000", port, "listenUDP with port restriction of 5000 listened on incorrect port")
 
 	portMin := 5100
 	portMax := 5109
@@ -119,11 +121,12 @@ func TestListenUDP(t *testing.T) {
 	result := make([]int, 0, total)
 	portRange := make([]int, 0, total)
 	for i := range total {
-		conn, err = listenUDPInPortRange(agent.net, agent.log, portMax, portMin, udp, &net.UDPAddr{IP: ip, Port: 0})
-		require.NoError(t, err, "listenUDP error with no port restriction")
-		require.NotNil(t, conn, "listenUDP error with no port restriction return a nil conn")
+		boundConn, listenErr := listenUDPInPortRange(agent.net, agent.log, portMax, portMin, udp, &net.UDPAddr{IP: ip, Port: 0})
+		require.NoError(t, listenErr)
+		require.NotNil(t, boundConn)
+		t.Cleanup(func() { require.NoError(t, boundConn.Close()) })
 
-		_, port, err = net.SplitHostPort(conn.LocalAddr().String())
+		_, port, err = net.SplitHostPort(boundConn.LocalAddr().String())
 		require.NoError(t, err)
 
 		p, _ := strconv.Atoi(port)
@@ -131,19 +134,17 @@ func TestListenUDP(t *testing.T) {
 		result = append(result, p)
 		portRange = append(portRange, portMin+i)
 	}
-	require.False(t, sort.IntsAreSorted(result))
-	sort.Ints(result)
-	require.Equal(t, result, portRange)
+	require.ElementsMatch(t, portRange, result)
 	_, err = listenUDPInPortRange(agent.net, agent.log, portMax, portMin, udp, &net.UDPAddr{IP: ip, Port: 0})
-	require.Equal(t, err, ErrPort, "listenUDP with port restriction [%d, %d], did not return ErrPort", portMin, portMax)
+	require.ErrorIs(t, err, ErrPort, "listenUDP with port restriction [%d, %d], did not return ErrPort", portMin, portMax)
 }
 
 func TestGatherConcurrency(t *testing.T) {
 	defer test.CheckRoutines(t)()
 
 	defer test.TimeOut(time.Second * 30).Stop()
-
-	agent, err := NewAgent(&AgentConfig{NetworkTypes: []NetworkType{NetworkTypeUDP4, NetworkTypeUDP6}, IncludeLoopback: true})
+	agentGatherOptions := []GatherOption{WithNetworkTypes([]NetworkType{NetworkTypeUDP4, NetworkTypeUDP6})}
+	agent, err := NewAgent(WithIncludeLoopback())
 	require.NoError(t, err)
 	defer func() {
 		require.NoError(t, agent.Close())
@@ -156,36 +157,33 @@ func TestGatherConcurrency(t *testing.T) {
 
 	// Testing for panic
 	for range 10 {
-		_ = agent.GatherCandidates()
+		_ = agent.Gather(agentGatherOptions...)
 	}
 
 	<-candidateGathered.Done()
 }
 
-// TestAgentRestartThenGatherRepeatedly guards a gathering-state race where
-// restarting mid-gather leaves gatheringState wedged, so subsequent
-// GatherCandidates calls fail with ErrMultipleGatherAttempted.
-func TestAgentRestartThenGatherRepeatedly(t *testing.T) {
+// TestAgentGatherRepeatedly verifies that repeated gathering can be canceled safely.
+func TestAgentGatherRepeatedly(t *testing.T) {
 	defer test.CheckRoutines(t)()
 	defer test.TimeOut(time.Second * 30).Stop()
 
-	agent, err := NewAgent(&AgentConfig{})
+	agent, err := NewAgent()
 	require.NoError(t, err)
 	defer func() { require.NoError(t, agent.Close()) }()
 
 	require.NoError(t, agent.OnCandidate(func(Candidate) {}))
-	require.NoError(t, agent.GatherCandidates())
+	require.NoError(t, agent.Gather())
 
 	// Restart immediately, before the previous cycle has settled, many times.
 	const restarts = 300
 	for range restarts {
-		require.NoError(t, agent.Restart("", ""))
-		require.NoError(t, agent.GatherCandidates())
+		require.NoError(t, agent.Gather())
 	}
 }
 
 func TestCompleteGatheringIgnoresOldGeneration(t *testing.T) {
-	agent, err := NewAgent(&AgentConfig{})
+	agent, err := NewAgent()
 	require.NoError(t, err)
 	defer func() { require.NoError(t, agent.Close()) }()
 
@@ -200,7 +198,7 @@ func TestCompleteGatheringIgnoresOldGeneration(t *testing.T) {
 		agent.gatherGeneration = 2
 		agent.gatheringState = GatheringStateGathering
 	}))
-	require.NoError(t, agent.completeGathering(1))
+	require.NoError(t, agent.completeGathering(context.Background(), 1))
 
 	state, err := agent.GetGatheringState()
 	require.NoError(t, err)
@@ -215,39 +213,76 @@ func TestCompleteGatheringIgnoresOldGeneration(t *testing.T) {
 	}, 50*time.Millisecond, time.Millisecond)
 }
 
-func TestContinualRegatherKeepsGeneration(t *testing.T) {
-	agent, err := NewAgentWithOptions(WithNet(newHostGatherNet(nil)), WithNetworkTypes([]NetworkType{NetworkTypeUDP4}), WithCandidateTypes([]CandidateType{CandidateTypeHost}), WithMulticastDNSMode(MulticastDNSModeDisabled), WithNetworkMonitorInterval(time.Millisecond), WithIncludeLoopback())
+func TestRegatherCompletesWithoutRestart(t *testing.T) {
+	defer test.CheckRoutines(t)()
+	options := []GatherOption{WithNetworkTypes([]NetworkType{NetworkTypeUDP4}), WithCandidateTypes([]CandidateType{CandidateTypeHost})}
+	agent, err := NewAgent(WithNet(newHostGatherNet(nil)), WithMulticastDNSMode(MulticastDNSModeDisabled), WithIncludeLoopback())
 	require.NoError(t, err)
 	defer func() { require.NoError(t, agent.Close()) }()
 
-	candidates := make(chan Candidate, 1)
-	require.NoError(t, agent.OnCandidate(func(candidate Candidate) {
-		if candidate != nil {
-			candidates <- candidate
+	candidates := gatherAndCollectCandidates(t, agent, options...)
+	require.NotEmpty(t, candidates)
+	ufrag, password, err := agent.GetLocalUserCredentials()
+	require.NoError(t, err)
+	for range 3 {
+		gatherAndCollectCandidates(t, agent, options...)
+		state, stateErr := agent.GetGatheringState()
+		require.NoError(t, stateErr)
+		require.Equal(t, GatheringStateComplete, state)
+		currentUfrag, currentPassword, credentialsErr := agent.GetLocalUserCredentials()
+		require.NoError(t, credentialsErr)
+		require.Equal(t, ufrag, currentUfrag)
+		require.Equal(t, password, currentPassword)
+		require.Zero(t, agent.gatherGeneration)
+		currentCandidates, candidatesErr := agent.GetLocalCandidates()
+		require.NoError(t, candidatesErr)
+		for _, candidate := range candidates {
+			require.Contains(t, currentCandidates, candidate)
 		}
-	}))
-
-	generation := agent.gatherGeneration
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		agent.startNetworkMonitoring(ctx, generation, agent.localUfrag)
-	}()
-
-	var candidate Candidate
-	select {
-	case candidate = <-candidates:
-	case <-time.After(time.Second):
-		require.FailNow(t, "timed out waiting for continual regather")
 	}
-	cancel()
-	<-done
+}
 
-	extension, ok := candidate.GetExtension("generation")
-	require.True(t, ok)
-	require.Equal(t, strconv.FormatUint(generation, 10), extension.Value)
-	require.Equal(t, generation, agent.gatherGeneration)
+func TestGatherRefreshesInterfaceSnapshot(t *testing.T) {
+	defer test.CheckRoutines(t)()
+
+	ips := []string{"10.0.0.1", "10.0.0.2"}
+	nw, err := vnet.NewNet(&vnet.NetConfig{StaticIPs: ips})
+	require.NoError(t, err)
+	router, err := vnet.NewRouter(&vnet.RouterConfig{CIDR: "10.0.0.0/24", LoggerFactory: logging.NewDefaultLoggerFactory()})
+	require.NoError(t, err)
+	require.NoError(t, router.AddNet(nw))
+	network := &mutableNet{Net: nw}
+	var scans atomic.Int32
+	agent, err := NewAgent(
+		WithNet(network),
+		WithMulticastDNSMode(MulticastDNSModeDisabled),
+		WithInterfaceFilter(func(string) bool {
+			// Exactly one interface is exposed, so each filter call is one scan.
+			scans.Add(1)
+
+			return true
+		}),
+		WithAddressRewriteRules(AddressRewriteRule{
+			External: []string{"203.0.113.50"}, AsCandidateType: CandidateTypeServerReflexive, Mode: AddressRewriteAppend,
+		}),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, agent.Close()) }()
+
+	for i, ip := range ips {
+		iface := transport.NewInterface(net.Interface{Index: 1, Name: "eth0", Flags: net.FlagUp})
+		iface.AddAddress(&net.IPNet{IP: net.ParseIP(ip), Mask: net.CIDRMask(24, 32)})
+		network.setInterfaces([]*transport.Interface{iface})
+
+		// Default candidate types exercise host, STUN, mapped srflx, and TURN gathering.
+		candidates := gatherAndCollectCandidates(t, agent, WithNetworkTypes([]NetworkType{NetworkTypeUDP4}))
+		require.EqualValues(t, i+1, scans.Load(), "one interface scan per gather")
+		addresses := make([]string, 0, len(candidates))
+		for _, candidate := range candidates {
+			addresses = append(addresses, candidate.Address())
+		}
+		require.ElementsMatch(t, []string{ip, "203.0.113.50"}, addresses)
+	}
 }
 
 func TestLoopbackCandidate(t *testing.T) {
@@ -256,7 +291,7 @@ func TestLoopbackCandidate(t *testing.T) {
 	defer test.TimeOut(time.Second * 30).Stop()
 	type testCase struct {
 		name        string
-		agentConfig *AgentConfig
+		agentConfig []AgentOption
 		loExpected  bool
 	}
 	mux, err := NewMultiUDPMuxFromPort(12500)
@@ -269,21 +304,22 @@ func TestLoopbackCandidate(t *testing.T) {
 	defer func() {
 		_ = unspecConn.Close()
 	}()
-	muxUnspecDefault := NewUDPMuxDefault(UDPMuxParams{UDPConn: unspecConn})
+	muxUnspecDefault, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: unspecConn})
+	require.NoError(t, err)
 
 	testCases := []testCase{
-		{name: "mux should not have loopback candidate", agentConfig: &AgentConfig{NetworkTypes: []NetworkType{NetworkTypeUDP4, NetworkTypeUDP6}, UDPMux: mux}, loExpected: false},
-		{name: "mux with loopback should not have loopback candidate", agentConfig: &AgentConfig{NetworkTypes: []NetworkType{NetworkTypeUDP4, NetworkTypeUDP6}, UDPMux: muxWithLo}, loExpected: true},
-		{name: "UDPMuxDefault with unspecified IP should not have loopback candidate", agentConfig: &AgentConfig{NetworkTypes: []NetworkType{NetworkTypeUDP4, NetworkTypeUDP6}, UDPMux: muxUnspecDefault}, loExpected: false},
-		{name: "UDPMuxDefault with unspecified IP should respect agent includeloopback", agentConfig: &AgentConfig{NetworkTypes: []NetworkType{NetworkTypeUDP4, NetworkTypeUDP6}, UDPMux: muxUnspecDefault, IncludeLoopback: true}, loExpected: true},
-		{name: "includeloopback enabled", agentConfig: &AgentConfig{NetworkTypes: []NetworkType{NetworkTypeUDP4, NetworkTypeUDP6}, IncludeLoopback: true}, loExpected: true},
-		{name: "includeloopback disabled", agentConfig: &AgentConfig{NetworkTypes: []NetworkType{NetworkTypeUDP4, NetworkTypeUDP6}, IncludeLoopback: false}, loExpected: false},
+		{name: "mux should not have loopback candidate", agentConfig: []AgentOption{WithUDPMux(mux)}, loExpected: false},
+		{name: "mux with loopback should not have loopback candidate", agentConfig: []AgentOption{WithUDPMux(muxWithLo)}, loExpected: true},
+		{name: "UDPMuxDefault with unspecified IP should not have loopback candidate", agentConfig: []AgentOption{WithUDPMux(muxUnspecDefault)}, loExpected: false},
+		{name: "UDPMuxDefault with unspecified IP should respect agent includeloopback", agentConfig: []AgentOption{WithUDPMux(muxUnspecDefault), WithIncludeLoopback()}, loExpected: true},
+		{name: "includeloopback enabled", agentConfig: []AgentOption{WithIncludeLoopback()}, loExpected: true},
+		{name: "includeloopback disabled", agentConfig: []AgentOption{}, loExpected: false},
 	}
 
 	for _, tc := range testCases {
 		tcase := tc
 		t.Run(tcase.name, func(t *testing.T) {
-			agent, err := NewAgent(tc.agentConfig)
+			agent, err := NewAgent(tc.agentConfig...)
 			require.NoError(t, err)
 			defer func() {
 				require.NoError(t, agent.Close())
@@ -303,7 +339,7 @@ func TestLoopbackCandidate(t *testing.T) {
 				}
 				t.Log(c.NetworkType(), c.Priority(), c)
 			}))
-			require.NoError(t, agent.GatherCandidates())
+			require.NoError(t, agent.Gather())
 
 			<-candidateGathered.Done()
 
@@ -344,13 +380,15 @@ func TestSTUNConcurrency(t *testing.T) {
 		_ = listener.Close()
 	}()
 
-	tcpMux := NewTCPMuxDefault(TCPMuxParams{Listener: listener, Logger: logging.NewDefaultLoggerFactory().NewLogger("ice"), ReadBufferSize: 8})
+	tcpMux, err := NewTCPMuxDefault(TCPMuxParams{Listener: listener, Logger: logging.NewDefaultLoggerFactory().NewLogger("ice"), ReadBufferSize: 8})
+	require.NoError(t, err)
 	defer func() {
 		_ = tcpMux.Close()
 	}()
-
-	agent, err := NewAgent(&AgentConfig{NetworkTypes: supportedNetworkTypes(), Urls: urls, CandidateTypes: []CandidateType{CandidateTypeHost, CandidateTypeServerReflexive}, TCPMux: tcpMux})
+	agentGatherOptions := []GatherOption{WithNetworkTypes(supportedNetworkTypes()), WithURLs(urls), WithCandidateTypes([]CandidateType{CandidateTypeHost, CandidateTypeServerReflexive})}
+	agent, err := NewAgent(WithTCPMux(tcpMux))
 	require.NoError(t, err)
+
 	defer func() {
 		require.NoError(t, agent.Close())
 	}()
@@ -364,7 +402,7 @@ func TestSTUNConcurrency(t *testing.T) {
 		}
 		t.Log(c.NetworkType(), c.Priority(), c)
 	}))
-	require.NoError(t, agent.GatherCandidates())
+	require.NoError(t, agent.Gather(agentGatherOptions...))
 
 	<-candidateGathered.Done()
 }
@@ -406,9 +444,10 @@ func TestTURNConcurrency(t *testing.T) {
 			}
 		}
 		urls = append(urls, &stun.URI{Scheme: scheme, Host: localhostIPStr, Username: "username", Password: "password", Proto: protocol, Port: serverPort})
-
-		agent, err := NewAgent(&AgentConfig{CandidateTypes: []CandidateType{CandidateTypeRelay}, InsecureSkipVerify: true, NetworkTypes: supportedNetworkTypes(), Urls: urls})
+		agentGatherOptions := []GatherOption{WithCandidateTypes([]CandidateType{CandidateTypeRelay}), WithNetworkTypes(supportedNetworkTypes()), WithURLs(urls)}
+		agent, err := NewAgent(WithInsecureSkipVerify(true))
 		require.NoError(t, err)
+
 		defer func() {
 			require.NoError(t, agent.Close())
 		}()
@@ -419,7 +458,7 @@ func TestTURNConcurrency(t *testing.T) {
 				candidateGatheredFunc()
 			}
 		}))
-		require.NoError(t, agent.GatherCandidates())
+		require.NoError(t, agent.Gather(agentGatherOptions...))
 
 		<-candidateGathered.Done()
 	}
@@ -457,7 +496,7 @@ func TestTURNConcurrency(t *testing.T) {
 		certificate, genErr := selfsign.GenerateSelfSigned()
 		require.NoError(t, genErr)
 
-		serverListener, err := dtls.ListenWithOptions("udp", &net.UDPAddr{IP: net.ParseIP(localhostIPStr), Port: 0}, dtls.WithCertificates(certificate))
+		serverListener, err := dtls.ListenAddr("udp", &net.UDPAddr{IP: net.ParseIP(localhostIPStr), Port: 0}, dtls.WithCertificates(certificate))
 		require.NoError(t, err)
 		serverPort := portFromAddr(t, serverListener.Addr())
 
@@ -486,9 +525,10 @@ func TestSTUNTURNConcurrency(t *testing.T) {
 		urls = append(urls, &stun.URI{Scheme: stun.SchemeTypeSTUN, Host: localhostIPStr, Port: serverPort + 1})
 	}
 	urls = append(urls, &stun.URI{Scheme: stun.SchemeTypeTURN, Proto: stun.ProtoTypeUDP, Host: localhostIPStr, Port: serverPort, Username: "username", Password: "password"})
-
-	agent, err := NewAgent(&AgentConfig{NetworkTypes: supportedNetworkTypes(), Urls: urls, CandidateTypes: []CandidateType{CandidateTypeServerReflexive, CandidateTypeRelay}})
+	agentGatherOptions := []GatherOption{WithNetworkTypes(supportedNetworkTypes()), WithURLs(urls), WithCandidateTypes([]CandidateType{CandidateTypeServerReflexive, CandidateTypeRelay})}
+	agent, err := NewAgent()
 	require.NoError(t, err)
+
 	defer func() {
 		require.NoError(t, agent.Close())
 	}()
@@ -502,7 +542,7 @@ func TestSTUNTURNConcurrency(t *testing.T) {
 				candidateGatheredFunc()
 			}
 		}))
-		require.NoError(t, agent.GatherCandidates())
+		require.NoError(t, agent.Gather(agentGatherOptions...))
 
 		<-candidateGathered.Done()
 		gatherLim.Stop()
@@ -531,9 +571,10 @@ func TestTURNSrflx(t *testing.T) {
 	}()
 
 	urls := []*stun.URI{{Scheme: stun.SchemeTypeTURN, Proto: stun.ProtoTypeUDP, Host: localhostIPStr, Port: serverPort, Username: "username", Password: "password"}}
-
-	agent, err := NewAgent(&AgentConfig{NetworkTypes: supportedNetworkTypes(), Urls: urls, CandidateTypes: []CandidateType{CandidateTypeServerReflexive, CandidateTypeRelay}})
+	agentGatherOptions := []GatherOption{WithNetworkTypes(supportedNetworkTypes()), WithURLs(urls), WithCandidateTypes([]CandidateType{CandidateTypeServerReflexive, CandidateTypeRelay})}
+	agent, err := NewAgent()
 	require.NoError(t, err)
+
 	defer func() {
 		require.NoError(t, agent.Close())
 	}()
@@ -545,7 +586,7 @@ func TestTURNSrflx(t *testing.T) {
 		}
 	}))
 
-	require.NoError(t, agent.GatherCandidates())
+	require.NoError(t, agent.Gather(agentGatherOptions...))
 
 	<-candidateGathered.Done()
 }
@@ -592,17 +633,19 @@ func TestGatherCandidatesRelayProducesRelay(t *testing.T) {
 			server, err := turn.NewServer(conf)
 			require.NoError(t, err)
 			defer func() { require.NoError(t, server.Close()) }()
-
-			agent, err := NewAgentWithOptions(
+			agentGatherOptions := []GatherOption{
 				WithNetworkTypes([]NetworkType{relayNetwork}),
 				WithTURNTransportProtocols([]NetworkType{network}),
 				WithCandidateTypes([]CandidateType{CandidateTypeRelay}),
+				WithURLs([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Host: host, Port: portFromAddr(t, addr), Proto: proto, Username: "username", Password: "password"}}),
+			}
+			agent, err := NewAgent(
 				WithMulticastDNSMode(MulticastDNSModeDisabled),
-				WithUrls([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Host: host, Port: portFromAddr(t, addr), Proto: proto, Username: "username", Password: "password"}}),
 			)
 			require.NoError(t, err)
+
 			defer func() { require.NoError(t, agent.Close()) }()
-			candidates := gatherAndCollectCandidates(t, agent)
+			candidates := gatherAndCollectCandidates(t, agent, agentGatherOptions...)
 			require.Len(t, candidates, 1)
 			candidate := candidates[0]
 			require.Equal(t, CandidateTypeRelay, candidate.Type())
@@ -1230,17 +1273,19 @@ func TestGatherCandidatesRelayCallsAddRelayCandidates(t *testing.T) {
 	stubClient := &stubTurnClient{}
 	locConn := newStubPacketConn(&net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 50000})
 	stubClient.relayConn = locConn
-
-	agent, err := NewAgentWithOptions(
-		WithNet(newRelayGatherNet(&net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 50000})),
+	agentGatherOptions := []GatherOption{
 		WithNetworkTypes([]NetworkType{NetworkTypeUDP4}),
 		WithTURNTransportProtocols([]NetworkType{NetworkTypeUDP4}),
 		WithCandidateTypes([]CandidateType{CandidateTypeRelay}),
+		WithURLs([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Host: "127.0.0.1", Port: 3478, Username: "username", Password: "password", Proto: stun.ProtoTypeUDP}}),
+	}
+	agent, err := NewAgent(
+		WithNet(newRelayGatherNet(&net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 50000})),
 		WithAddressRewriteRules(AddressRewriteRule{External: []string{"198.51.100.77"}, Local: "10.0.0.1", Iface: "relaytest0", AsCandidateType: CandidateTypeRelay, Mode: AddressRewriteReplace}),
-		WithUrls([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Host: "127.0.0.1", Port: 3478, Username: "username", Password: "password", Proto: stun.ProtoTypeUDP}}),
 		WithMulticastDNSMode(MulticastDNSModeDisabled),
 	)
 	require.NoError(t, err)
+
 	defer func() {
 		require.NoError(t, agent.Close())
 	}()
@@ -1258,7 +1303,7 @@ func TestGatherCandidatesRelayCallsAddRelayCandidates(t *testing.T) {
 		}
 	}))
 
-	agent.gatherCandidatesRelay(context.Background(), agent.urls, agent.gatherGeneration)
+	agent.gatherCandidatesRelay(context.Background(), mustGatherConfigForAgent(t, agent, agentGatherOptions...), agent.gatherGeneration)
 
 	var cand Candidate
 	select {
@@ -1285,20 +1330,22 @@ func TestGatherCandidatesRelayRespectsInterfaceFilter(t *testing.T) {
 
 	netCapture := newRelayListenCaptureNet()
 	stubClient := &stubTurnClient{}
-
-	agent, err := NewAgentWithOptions(
-		WithNet(netCapture),
+	agentGatherOptions := []GatherOption{
 		WithNetworkTypes([]NetworkType{NetworkTypeUDP4}),
 		WithTURNTransportProtocols([]NetworkType{NetworkTypeUDP4}),
 		WithCandidateTypes([]CandidateType{CandidateTypeRelay}),
+		WithURLs([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Host: "127.0.0.1", Port: 3478, Username: "username", Password: "password", Proto: stun.ProtoTypeUDP}}),
+	}
+	agent, err := NewAgent(
+		WithNet(netCapture),
 		WithMulticastDNSMode(MulticastDNSModeDisabled),
-		WithUrls([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Host: "127.0.0.1", Port: 3478, Username: "username", Password: "password", Proto: stun.ProtoTypeUDP}}),
 		WithInterfaceFilter(func(iface string) bool {
 			return iface == "eth0" //nolint:goconst
 		}),
 		WithIncludeLoopback(),
 	)
 	require.NoError(t, err)
+
 	defer func() {
 		require.NoError(t, agent.Close())
 	}()
@@ -1311,7 +1358,7 @@ func TestGatherCandidatesRelayRespectsInterfaceFilter(t *testing.T) {
 
 	require.NoError(t, agent.OnCandidate(func(Candidate) {}))
 
-	agent.gatherCandidatesRelay(context.Background(), agent.urls, agent.gatherGeneration)
+	agent.gatherCandidatesRelay(context.Background(), mustGatherConfigForAgent(t, agent, agentGatherOptions...), agent.gatherGeneration)
 
 	listenAddrs := netCapture.listenAddresses()
 	require.NotEmpty(t, listenAddrs)
@@ -1346,15 +1393,18 @@ func TestGatherCandidatesRelayRespectsNetworkTypeAndTransport(t *testing.T) { //
 
 						return net.ResolveUDPAddr(network, serverAddr)
 					}
-					agent, err := NewAgentWithOptions(
-						WithNet(turnNet),
+					agentGatherOptions := []GatherOption{
 						WithNetworkTypes(candidateNetworks),
 						WithTURNTransportProtocols([]NetworkType{transportType}),
 						WithCandidateTypes([]CandidateType{CandidateTypeRelay}),
+						WithURLs([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Host: "turn.test", Port: 3478, Username: "username", Password: "password", Proto: stun.ProtoTypeUDP}}),
+					}
+					agent, err := NewAgent(
+						WithNet(turnNet),
 						WithMulticastDNSMode(MulticastDNSModeDisabled),
-						WithUrls([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Host: "turn.test", Port: 3478, Username: "username", Password: "password", Proto: stun.ProtoTypeUDP}}),
 					)
 					require.NoError(t, err)
+
 					defer func() { require.NoError(t, agent.Close()) }()
 					agent.turnClientFactory = func(cfg *turn.ClientConfig) (turnClient, error) {
 						assert.Equal(t, serverAddr, cfg.TURNServerAddr)
@@ -1373,14 +1423,16 @@ func TestGatherCandidatesRelayRespectsNetworkTypeAndTransport(t *testing.T) { //
 						return client, nil
 					}
 					require.NoError(t, agent.OnCandidate(func(Candidate) {}))
-					agent.gatherCandidatesRelay(context.Background(), agent.urls, agent.gatherGeneration)
+					agent.gatherCandidatesRelay(context.Background(), mustGatherConfigForAgent(t, agent, agentGatherOptions...), agent.gatherGeneration)
 					require.True(t, client.allocateCalled, "TURN transport must remain independent of candidate family")
 					candidates, err := agent.GetLocalCandidates()
 					require.NoError(t, err)
 					if len(candidateNetworks) == 0 || candidateNetworks[0] == relayType {
 						require.Len(t, candidates, 1)
 						require.Equal(t, relayType, candidates[0].NetworkType())
-						require.Equal(t, transportIP.String(), candidates[0].RelatedAddress().Address)
+						extension, ok := candidates[0].GetExtension("raddr")
+						require.True(t, ok)
+						require.Equal(t, transportIP.String(), extension.Value)
 						require.False(t, client.closeCalled)
 					} else {
 						require.Empty(t, candidates)
@@ -1397,16 +1449,18 @@ func TestGatherCandidatesRelayRespectsNetworkTypeAndTransport(t *testing.T) { //
 
 	t.Run("skips TCP transport URL when TURN transport protocols allow only UDP", func(t *testing.T) {
 		stubClient := &stubTurnClient{}
-
-		agent, err := NewAgentWithOptions(
-			WithNet(newRelayGatherNet(&net.UDPAddr{IP: net.IPv4(10, 0, 0, 3), Port: 50000})),
+		agentGatherOptions := []GatherOption{
 			WithNetworkTypes([]NetworkType{NetworkTypeUDP4}),
 			WithTURNTransportProtocols([]NetworkType{NetworkTypeUDP4}),
 			WithCandidateTypes([]CandidateType{CandidateTypeRelay}),
-			WithUrls([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Host: "127.0.0.1", Port: 3478, Username: "username", Password: "password", Proto: stun.ProtoTypeTCP}}),
+			WithURLs([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Host: "127.0.0.1", Port: 3478, Username: "username", Password: "password", Proto: stun.ProtoTypeTCP}}),
+		}
+		agent, err := NewAgent(
+			WithNet(newRelayGatherNet(&net.UDPAddr{IP: net.IPv4(10, 0, 0, 3), Port: 50000})),
 			WithMulticastDNSMode(MulticastDNSModeDisabled),
 		)
 		require.NoError(t, err)
+
 		defer func() {
 			require.NoError(t, agent.Close())
 		}()
@@ -1426,7 +1480,7 @@ func TestGatherCandidatesRelayRespectsNetworkTypeAndTransport(t *testing.T) { //
 			}
 		}))
 
-		agent.gatherCandidatesRelay(context.Background(), agent.urls, agent.gatherGeneration)
+		agent.gatherCandidatesRelay(context.Background(), mustGatherConfigForAgent(t, agent, agentGatherOptions...), agent.gatherGeneration)
 
 		select {
 		case <-candidateCh:
@@ -1442,15 +1496,18 @@ func TestGatherCandidatesRelayDefaultClientError(t *testing.T) {
 	defer test.CheckRoutines(t)()
 
 	errConn := &errorPacketConn{addr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}}
-	agent, err := NewAgentWithOptions(
-		WithNet(&errorTurnNet{pc: errConn}),
+	agentGatherOptions := []GatherOption{
 		WithNetworkTypes([]NetworkType{NetworkTypeUDP4}),
 		WithTURNTransportProtocols([]NetworkType{NetworkTypeUDP4}),
 		WithCandidateTypes([]CandidateType{CandidateTypeRelay}),
-		WithUrls([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Proto: stun.ProtoTypeUDP, Host: "127.0.0.1", Port: 3478, Username: "user", Password: "pass"}}),
+		WithURLs([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Proto: stun.ProtoTypeUDP, Host: "127.0.0.1", Port: 3478, Username: "user", Password: "pass"}}),
+	}
+	agent, err := NewAgent(
+		WithNet(&errorTurnNet{pc: errConn}),
 		WithMulticastDNSMode(MulticastDNSModeDisabled),
 	)
 	require.NoError(t, err)
+
 	defer func() {
 		require.NoError(t, agent.Close())
 	}()
@@ -1462,7 +1519,7 @@ func TestGatherCandidatesRelayDefaultClientError(t *testing.T) {
 		}
 	}))
 
-	agent.gatherCandidatesRelay(context.Background(), agent.urls, agent.gatherGeneration)
+	agent.gatherCandidatesRelay(context.Background(), mustGatherConfigForAgent(t, agent, agentGatherOptions...), agent.gatherGeneration)
 
 	select {
 	case <-candidateCh:
@@ -1474,7 +1531,7 @@ func TestGatherCandidatesRelayDefaultClientError(t *testing.T) {
 }
 
 func TestCloseConnLog(t *testing.T) {
-	a, err := NewAgent(&AgentConfig{})
+	a, err := NewAgent()
 	require.NoError(t, err)
 	defer func() {
 		require.NoError(t, a.Close())
@@ -1543,9 +1600,16 @@ func TestTURNProxyDialer(t *testing.T) {
 
 	proxyDialer, err := proxy.FromURL(tcpProxyURI, proxy.Direct)
 	require.NoError(t, err)
-
-	agent, err := NewAgent(&AgentConfig{CandidateTypes: []CandidateType{CandidateTypeRelay}, NetworkTypes: supportedNetworkTypes(), Urls: []*stun.URI{{Scheme: stun.SchemeTypeTURN, Host: localhostIPStr, Username: "username", Password: "password", Proto: stun.ProtoTypeTCP, Port: 5000}}, ProxyDialer: proxyDialer})
+	agentGatherOptions := []GatherOption{
+		WithCandidateTypes([]CandidateType{CandidateTypeRelay}),
+		WithNetworkTypes(supportedNetworkTypes()),
+		WithURLs([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Host: localhostIPStr, Username: "username", Password: "password", Proto: stun.ProtoTypeTCP, Port: 5000}}),
+	}
+	agent, err := NewAgent(
+		WithProxyDialer(proxyDialer),
+	)
 	require.NoError(t, err)
+
 	defer func() {
 		require.NoError(t, agent.Close())
 	}()
@@ -1557,7 +1621,7 @@ func TestTURNProxyDialer(t *testing.T) {
 		}
 	}))
 
-	require.NoError(t, agent.GatherCandidates())
+	require.NoError(t, agent.Gather(agentGatherOptions...))
 	<-candidateGatherFinish.Done()
 	<-proxyWasDialed.Done()
 }
@@ -1567,16 +1631,18 @@ func TestGatherCandidatesRelayTURNOverTCPProducesUDPRelayCandidate(t *testing.T)
 
 	stubClient := &stubTurnClient{}
 	stubClient.relayConn = newStubPacketConn(&net.UDPAddr{IP: net.IPv4(203, 0, 113, 10), Port: 6000})
-
-	agent, err := NewAgentWithOptions(
-		WithNet(newRelayGatherNet(&net.UDPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 50000})),
+	agentGatherOptions := []GatherOption{
 		WithNetworkTypes([]NetworkType{NetworkTypeUDP4, NetworkTypeTCP4}),
 		WithTURNTransportProtocols([]NetworkType{NetworkTypeTCP4}),
 		WithCandidateTypes([]CandidateType{CandidateTypeRelay}),
-		WithUrls([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Host: "example.com", Port: 3478, Username: "username", Password: "password", Proto: stun.ProtoTypeTCP}}),
+		WithURLs([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Host: "example.com", Port: 3478, Username: "username", Password: "password", Proto: stun.ProtoTypeTCP}}),
+	}
+	agent, err := NewAgent(
+		WithNet(newRelayGatherNet(&net.UDPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 50000})),
 		WithMulticastDNSMode(MulticastDNSModeDisabled),
 	)
 	require.NoError(t, err)
+
 	defer func() {
 		require.NoError(t, agent.Close())
 	}()
@@ -1603,7 +1669,7 @@ func TestGatherCandidatesRelayTURNOverTCPProducesUDPRelayCandidate(t *testing.T)
 		}
 	}))
 
-	agent.gatherCandidatesRelay(context.Background(), agent.urls, agent.gatherGeneration)
+	agent.gatherCandidatesRelay(context.Background(), mustGatherConfigForAgent(t, agent, agentGatherOptions...), agent.gatherGeneration)
 
 	select {
 	case relay := <-relayCandidateCh:
@@ -1618,15 +1684,18 @@ func TestGatherCandidatesRelayProxySkipsTURNResolution(t *testing.T) {
 	defer test.CheckRoutines(t)()
 
 	turnNet := &unresolvableRelayGatherNet{relayGatherNet: newRelayGatherNet(&net.UDPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 50000})}
-	agent, err := NewAgentWithOptions(
-		WithNet(turnNet),
+	agentGatherOptions := []GatherOption{
 		WithNetworkTypes([]NetworkType{NetworkTypeUDP4, NetworkTypeTCP4}),
 		WithTURNTransportProtocols([]NetworkType{NetworkTypeTCP4}),
 		WithCandidateTypes([]CandidateType{CandidateTypeRelay}),
-		WithUrls([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Host: "unresolvable.invalid", Port: 3478, Username: "username", Password: "password", Proto: stun.ProtoTypeTCP}}),
+		WithURLs([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Host: "unresolvable.invalid", Port: 3478, Username: "username", Password: "password", Proto: stun.ProtoTypeTCP}}),
+	}
+	agent, err := NewAgent(
+		WithNet(turnNet),
 		WithMulticastDNSMode(MulticastDNSModeDisabled),
 	)
 	require.NoError(t, err)
+
 	defer func() { require.NoError(t, agent.Close()) }()
 
 	agent.proxyDialer = &relayTCPProxyDialer{localAddr: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 55000}}
@@ -1637,7 +1706,7 @@ func TestGatherCandidatesRelayProxySkipsTURNResolution(t *testing.T) {
 		return nil, errors.New("stop after capturing config") //nolint:err113 // test
 	}
 
-	agent.gatherCandidatesRelay(context.Background(), agent.urls, agent.gatherGeneration)
+	agent.gatherCandidatesRelay(context.Background(), mustGatherConfigForAgent(t, agent, agentGatherOptions...), agent.gatherGeneration)
 
 	var config *turn.ClientConfig
 	select {
@@ -1652,13 +1721,13 @@ func TestGatherCandidatesRelayProxySkipsTURNResolution(t *testing.T) {
 
 func TestGatherCandidatesLocalUDPMux(t *testing.T) {
 	t.Run("requires mux", func(t *testing.T) {
-		agent, err := NewAgent(&AgentConfig{})
+		agent, err := NewAgent()
 		require.NoError(t, err)
 		defer func() {
 			require.NoError(t, agent.Close())
 		}()
 
-		err = agent.gatherCandidatesLocalUDPMux(context.Background(), agent.gatherGeneration, agent.localUfrag)
+		err = agent.gatherCandidatesLocalUDPMux(context.Background(), agent.gatherGeneration, agent.localUfrag, agent.mDNSMode)
 		require.ErrorIs(t, err, errUDPMuxDisabled)
 	})
 
@@ -1666,7 +1735,7 @@ func TestGatherCandidatesLocalUDPMux(t *testing.T) {
 		listenAddr := &net.UDPAddr{IP: net.IP{127, 0, 0, 1}, Port: 4789}
 		udpMux := newMockUDPMux([]net.Addr{listenAddr})
 
-		agent, err := NewAgent(&AgentConfig{NetworkTypes: []NetworkType{NetworkTypeUDP4}, CandidateTypes: []CandidateType{CandidateTypeHost}, UDPMux: udpMux, IncludeLoopback: true})
+		agent, err := NewAgent(WithUDPMux(udpMux), WithIncludeLoopback())
 		require.NoError(t, err)
 		defer func() {
 			require.NoError(t, agent.Close())
@@ -1674,7 +1743,7 @@ func TestGatherCandidatesLocalUDPMux(t *testing.T) {
 
 		require.NoError(t, agent.OnCandidate(func(Candidate) {}))
 
-		err = agent.gatherCandidatesLocalUDPMux(context.Background(), agent.gatherGeneration, agent.localUfrag)
+		err = agent.gatherCandidatesLocalUDPMux(context.Background(), agent.gatherGeneration, agent.localUfrag, agent.mDNSMode)
 		require.NoError(t, err)
 
 		candidates, err := agent.GetLocalCandidates()
@@ -1695,8 +1764,7 @@ func TestGatherCandidatesSrflxUDPMux(t *testing.T) {
 	srflxAddr := &stun.XORMappedAddress{IP: net.IP{203, 0, 113, 5}, Port: 50000}
 
 	udpMuxSrflx := newMockUniversalUDPMux([]net.Addr{relatedAddr}, srflxAddr)
-
-	agent, err := NewAgent(&AgentConfig{NetworkTypes: []NetworkType{NetworkTypeUDP4}, CandidateTypes: []CandidateType{CandidateTypeServerReflexive}, UDPMuxSrflx: udpMuxSrflx})
+	agent, err := NewAgent(WithUDPMuxSrflx(udpMuxSrflx))
 	require.NoError(t, err)
 	defer func() {
 		require.NoError(t, agent.Close())
@@ -1714,21 +1782,25 @@ func TestGatherCandidatesSrflxUDPMux(t *testing.T) {
 	require.True(t, ok, "expected server reflexive candidate")
 	require.Equal(t, srflxAddr.IP.String(), srflx.Address())
 	require.Equal(t, srflxAddr.Port, srflx.Port())
-	require.NotNil(t, srflx.RelatedAddress())
-	require.Equal(t, relatedAddr.IP.String(), srflx.RelatedAddress().Address)
-	require.Equal(t, relatedAddr.Port, srflx.RelatedAddress().Port)
+	address, ok := srflx.GetExtension("raddr")
+	require.True(t, ok)
+	require.Equal(t, relatedAddr.IP.String(), address.Value)
+	port, ok := srflx.GetExtension("rport")
+	require.True(t, ok)
+	require.Equal(t, strconv.Itoa(relatedAddr.Port), port.Value)
 	require.Equal(t, 1, udpMuxSrflx.connCount(), "expected mux to be asked for one connection")
 }
 
 func TestGatherCandidatesSrflxRespectsInterfaceFilter(t *testing.T) {
 	netCapture := newSrflxListenCaptureNet()
-
-	agent, err := NewAgentWithOptions(
-		WithNet(netCapture),
+	agentGatherOptions := []GatherOption{
 		WithNetworkTypes([]NetworkType{NetworkTypeUDP4}),
 		WithCandidateTypes([]CandidateType{CandidateTypeServerReflexive}),
+		WithURLs([]*stun.URI{{Scheme: stun.SchemeTypeSTUN, Host: localhostIPStr, Port: 9}}),
+	}
+	agent, err := NewAgent(
+		WithNet(netCapture),
 		WithMulticastDNSMode(MulticastDNSModeDisabled),
-		WithUrls([]*stun.URI{{Scheme: stun.SchemeTypeSTUN, Host: localhostIPStr, Port: 9}}),
 		WithInterfaceFilter(func(iface string) bool {
 			return iface == "eth0"
 		}),
@@ -1737,13 +1809,14 @@ func TestGatherCandidatesSrflxRespectsInterfaceFilter(t *testing.T) {
 	)
 
 	require.NoError(t, err)
+
 	defer func() {
 		require.NoError(t, agent.Close())
 	}()
 
 	require.NoError(t, agent.OnCandidate(func(Candidate) {}))
 
-	agent.gatherCandidatesSrflx(context.Background(), agent.urls, []NetworkType{NetworkTypeUDP4}, agent.gatherGeneration)
+	agent.gatherCandidatesSrflx(context.Background(), mustGatherConfigForAgent(t, agent, agentGatherOptions...), agent.gatherGeneration)
 
 	listenIPs := netCapture.listenCallIPs()
 	require.NotEmpty(t, listenIPs)
@@ -1757,8 +1830,7 @@ func TestGatherCandidatesSrflxUDPMuxRespectsURLTransport(t *testing.T) {
 	srflxAddr := &stun.XORMappedAddress{IP: net.IP{203, 0, 113, 6}, Port: 50001}
 
 	udpMuxSrflx := newMockUniversalUDPMux([]net.Addr{relatedAddr}, srflxAddr)
-
-	agent, err := NewAgent(&AgentConfig{NetworkTypes: []NetworkType{NetworkTypeUDP4}, CandidateTypes: []CandidateType{CandidateTypeServerReflexive}, UDPMuxSrflx: udpMuxSrflx})
+	agent, err := NewAgent(WithUDPMuxSrflx(udpMuxSrflx))
 
 	require.NoError(t, err)
 	defer func() {
@@ -1793,15 +1865,18 @@ func TestMultiUDPMuxUsage(t *testing.T) {
 		}()
 
 		expectedPorts = append(expectedPorts, portFromAddr(t, conn.LocalAddr()))
-		muxDefault := NewUDPMuxDefault(UDPMuxParams{UDPConn: conn})
+		muxDefault, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: conn})
+		require.NoError(t, err)
 		udpMuxInstances = append(udpMuxInstances, muxDefault)
 		idx := i
 		defer func() {
 			_ = udpMuxInstances[idx].Close()
 		}()
 	}
-
-	agent, err := NewAgent(&AgentConfig{NetworkTypes: []NetworkType{NetworkTypeUDP4, NetworkTypeUDP6}, CandidateTypes: []CandidateType{CandidateTypeHost}, UDPMux: NewMultiUDPMuxDefault(udpMuxInstances...)})
+	agentGatherOptions := []GatherOption{WithNetworkTypes([]NetworkType{NetworkTypeUDP4, NetworkTypeUDP6}), WithCandidateTypes([]CandidateType{CandidateTypeHost})}
+	multiMux, err := NewMultiUDPMuxDefault(udpMuxInstances...)
+	require.NoError(t, err)
+	agent, err := NewAgent(WithUDPMux(multiMux))
 	require.NoError(t, err)
 	defer func() {
 		require.NoError(t, agent.Close())
@@ -1816,7 +1891,7 @@ func TestMultiUDPMuxUsage(t *testing.T) {
 		}
 		candidateCh <- c
 	}))
-	require.NoError(t, agent.GatherCandidates())
+	require.NoError(t, agent.Gather(agentGatherOptions...))
 
 	portFound := make(map[int]bool)
 	for c := range candidateCh {
@@ -1841,18 +1916,20 @@ func TestAddRelayCandidatesWithRewrite(t *testing.T) {
 		{name: "default families keep both aliases", rule: appendRule, expected: []string{"2001:db8::1", "203.0.113.77"}},
 		{name: "IPv4 keeps mapped alias", networks: []NetworkType{NetworkTypeUDP4}, rule: appendRule, expected: []string{"203.0.113.77"}},
 		{name: "IPv6 keeps original alias", networks: []NetworkType{NetworkTypeUDP6}, rule: appendRule, expected: []string{"2001:db8::1"}},
+		{name: "FQDN relay", networks: []NetworkType{NetworkTypeUDP6}, rule: AddressRewriteRule{External: []string{"relay.example"}, AsCandidateType: CandidateTypeRelay, Mode: AddressRewriteReplace}, expected: []string{"relay.example"}},
 		{name: "rule filter removes all replacements", networks: []NetworkType{NetworkTypeUDP4}, rule: AddressRewriteRule{External: []string{"2001:db8::77"}, AsCandidateType: CandidateTypeRelay, Mode: AddressRewriteReplace, Networks: []NetworkType{NetworkTypeUDP4}}, immediateCloses: 1},
 		{name: "candidate family removes all replacements", networks: []NetworkType{NetworkTypeUDP6}, rule: AddressRewriteRule{External: []string{"203.0.113.77"}, AsCandidateType: CandidateTypeRelay, Mode: AddressRewriteReplace}, immediateCloses: 1},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			defer test.CheckRoutines(t)()
-			agent, err := NewAgentWithOptions(WithNet(newHostGatherNet(nil)), WithNetworkTypes(testCase.networks), WithMulticastDNSMode(MulticastDNSModeDisabled), WithAddressRewriteRules(testCase.rule))
+			agentGatherOptions := []GatherOption{WithNetworkTypes(testCase.networks)}
+			agent, err := NewAgent(WithNet(newHostGatherNet(nil)), WithMulticastDNSMode(MulticastDNSModeDisabled), WithAddressRewriteRules(testCase.rule))
 			require.NoError(t, err)
 			defer func() { require.NoError(t, agent.Close()) }()
 			require.NoError(t, agent.OnCandidate(func(Candidate) {}))
 
 			var allocationCloses, transportCloses int
-			agent.addRelayCandidates(t.Context(), agent.gatherGeneration, relayEndpoint{
+			agent.addRelayCandidates(t.Context(), agent.gatherGeneration, mustGatherConfig(t, agentGatherOptions...).networkTypes, relayEndpoint{
 				network: udp, address: net.ParseIP("2001:db8::1"), port: 3478, relAddr: "198.51.100.77", relPort: 50000, conn: newStubPacketConn(nil),
 				closeConn: func() { allocationCloses++ },
 				onClose: func() error {
@@ -1866,6 +1943,9 @@ func TestAddRelayCandidatesWithRewrite(t *testing.T) {
 			addresses := make([]string, 0, len(candidates))
 			for _, candidate := range candidates {
 				addresses = append(addresses, candidate.Address())
+				copied, copyErr := candidate.copy()
+				require.NoError(t, copyErr)
+				require.Equal(t, candidate.Marshal(), copied.Marshal())
 			}
 			require.ElementsMatch(t, testCase.expected, addresses)
 			require.Equal(t, testCase.immediateCloses, allocationCloses)
@@ -1887,21 +1967,17 @@ func TestResolveAddressRewriteRespectsInterface(t *testing.T) {
 				t.Run(iface, func(t *testing.T) {
 					localIP := net.ParseIP("198.51.100.6")
 					original := localIP
-					var addresses []net.IP
-					var ok bool
 					if candidateType == CandidateTypeRelay {
 						original = net.ParseIP("10.0.0.41")
-						addresses, ok = agent.resolveRelayAddresses(relayEndpoint{address: original, relAddr: localIP.String(), iface: iface})
-					} else {
-						addresses, ok = agent.resolveSrflxAddresses(localIP, iface)
 					}
+					addresses, ok := agent.rewriteCandidateAddresses(candidateType, original.String(), localIP.String(), iface)
 					require.True(t, ok)
 					require.Len(t, addresses, 1)
 					expected := original.String()
 					if iface == "hosttest0" {
 						expected = "203.0.113.41"
 					}
-					require.Equal(t, expected, addresses[0].String())
+					require.Equal(t, expected, addresses[0])
 				})
 			}
 		})
@@ -1910,31 +1986,42 @@ func TestResolveAddressRewriteRespectsInterface(t *testing.T) {
 
 func TestGatherAddressRewriteAppendHostMux(t *testing.T) { //nolint:cyclop
 	for _, testCase := range []struct {
-		name    string
-		network NetworkType
-		muxes   int
+		name     string
+		network  NetworkType
+		muxes    int
+		external string
 	}{
-		{name: "TCP mux", network: NetworkTypeTCP4, muxes: 1},
-		{name: "multi TCP mux", network: NetworkTypeTCP4, muxes: 2},
-		{name: "multi UDP mux", network: NetworkTypeUDP4, muxes: 2},
+		{name: "TCP mux", network: NetworkTypeTCP4, muxes: 1, external: "198.51.100.1"},
+		{name: "multi TCP mux", network: NetworkTypeTCP4, muxes: 2, external: "198.51.100.1"},
+		{name: "multi UDP mux", network: NetworkTypeUDP4, muxes: 2, external: "198.51.100.1"},
+		{name: "FQDN TCP mux", network: NetworkTypeTCP4, muxes: 1, external: "relay.example"},
+		{name: "FQDN UDP mux", network: NetworkTypeUDP4, muxes: 1, external: "relay.example"},
+		{name: "FQDN UDP6 mux", network: NetworkTypeUDP6, muxes: 1, external: "relay.example"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Cleanup(test.CheckRoutines(t))
-			options := []AgentOption{
-				WithNet(newHostGatherNet(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})),
+			localIP := net.IPv4(127, 0, 0, 1)
+			if testCase.network.IsIPv6() {
+				localIP = net.IPv6loopback
+			}
+			optionsGatherOptions := []GatherOption{
 				WithCandidateTypes([]CandidateType{CandidateTypeHost}),
 				WithNetworkTypes([]NetworkType{testCase.network}),
+			}
+			options := []AgentOption{
+				WithNet(newHostGatherNet(&net.UDPAddr{IP: localIP})),
 				WithIncludeLoopback(),
 				WithMulticastDNSMode(MulticastDNSModeDisabled),
-				WithAddressRewriteRules(AddressRewriteRule{External: []string{"198.51.100.1"}, Local: "127.0.0.1", AsCandidateType: CandidateTypeHost, Mode: AddressRewriteAppend}),
+				WithAddressRewriteRules(AddressRewriteRule{External: []string{testCase.external}, Local: localIP.String(), AsCandidateType: CandidateTypeHost, Mode: AddressRewriteAppend}),
 			}
 			ports := make([]int, 0, testCase.muxes)
 			if testCase.network.IsTCP() {
 				muxes := make([]TCPMux, 0, testCase.muxes)
 				for range testCase.muxes {
-					listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+					listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: localIP})
 					require.NoError(t, err)
-					child := NewTCPMuxDefault(TCPMuxParams{Listener: listener, ReadBufferSize: 20})
+					child, err := NewTCPMuxDefault(TCPMuxParams{Listener: listener, ReadBufferSize: 20})
+					require.NoError(t, err)
 					t.Cleanup(func() { require.NoError(t, child.Close()) })
 					addr, ok := listener.Addr().(*net.TCPAddr)
 					require.True(t, ok)
@@ -1942,30 +2029,34 @@ func TestGatherAddressRewriteAppendHostMux(t *testing.T) { //nolint:cyclop
 					muxes = append(muxes, child)
 				}
 				mux := muxes[0]
+				var err error
 				if testCase.muxes > 1 {
-					mux = NewMultiTCPMuxDefault(muxes...)
+					mux, err = NewMultiTCPMuxDefault(muxes...)
+					require.NoError(t, err)
 				}
 				options = append(options, WithTCPMux(mux))
 			} else {
 				muxes := make([]UDPMux, 0, testCase.muxes)
 				for range testCase.muxes {
-					conn, err := net.ListenUDP(udp, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+					conn, err := net.ListenUDP(udp, &net.UDPAddr{IP: localIP})
 					require.NoError(t, err)
-					child := NewUDPMuxDefault(UDPMuxParams{UDPConn: conn})
+					child, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: conn})
+					require.NoError(t, err)
 					t.Cleanup(func() { require.NoError(t, child.Close()) })
 					addr, ok := conn.LocalAddr().(*net.UDPAddr)
 					require.True(t, ok)
 					ports = append(ports, addr.Port)
 					muxes = append(muxes, child)
 				}
-				mux := NewMultiUDPMuxDefault(muxes...)
+				mux, err := NewMultiUDPMuxDefault(muxes...)
+				require.NoError(t, err)
 				options = append(options, WithUDPMux(mux))
 			}
-			agent, err := NewAgentWithOptions(options...)
+			agent, err := NewAgent(options...)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, agent.Close()) })
 
-			candidates := gatherForRewriteTest(t, agent)
+			candidates := gatherForRewriteTest(t, agent, optionsGatherOptions...)
 			require.Len(t, candidates, 2*testCase.muxes)
 			byPort := make(map[int][]*CandidateHost)
 			for _, candidate := range candidates {
@@ -1976,6 +2067,10 @@ func TestGatherAddressRewriteAppendHostMux(t *testing.T) { //nolint:cyclop
 				if testCase.network.IsTCP() {
 					require.Equal(t, TCPTypePassive, host.TCPType())
 				}
+				copied, copyErr := host.copy()
+				require.NoError(t, copyErr)
+				require.Equal(t, host.Marshal(), copied.Marshal())
+				require.Equal(t, host.NetworkType(), copied.NetworkType())
 				byPort[host.Port()] = append(byPort[host.Port()], host)
 			}
 			require.Len(t, byPort, testCase.muxes)
@@ -2004,7 +2099,7 @@ func TestGatherAddressRewriteAppendHostMux(t *testing.T) { //nolint:cyclop
 			for _, port := range ports {
 				group := byPort[port]
 				require.Len(t, group, 2, "two aliases per mux port")
-				require.ElementsMatch(t, []string{"127.0.0.1", "198.51.100.1"}, []string{group[0].Address(), group[1].Address()})
+				require.ElementsMatch(t, []string{localIP.String(), testCase.external}, []string{group[0].Address(), group[1].Address()})
 				first, second := unwrap(group[0]), unwrap(group[1])
 				require.NotSame(t, first, second)
 				require.Same(t, first.underlying, second.underlying)
@@ -2027,7 +2122,7 @@ func TestCreateRelayCandidateErrorPaths(t *testing.T) {
 	newAgent := func(t *testing.T) *Agent {
 		t.Helper()
 
-		agent, err := NewAgentWithOptions(WithNet(newHostGatherNet(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})), WithMulticastDNSMode(MulticastDNSModeDisabled))
+		agent, err := NewAgent(WithNet(newHostGatherNet(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})), WithMulticastDNSMode(MulticastDNSModeDisabled))
 		require.NoError(t, err)
 		t.Cleanup(func() {
 			require.NoError(t, agent.Close())
@@ -2038,7 +2133,7 @@ func TestCreateRelayCandidateErrorPaths(t *testing.T) {
 
 	t.Run("incomplete endpoint is ignored", func(t *testing.T) {
 		agent := newAgent(t)
-		agent.addRelayCandidates(context.Background(), agent.gatherGeneration, relayEndpoint{})
+		agent.addRelayCandidates(context.Background(), agent.gatherGeneration, agent.networkTypes, relayEndpoint{})
 
 		candidates, err := agent.GetLocalCandidates()
 		require.NoError(t, err)
@@ -2048,7 +2143,7 @@ func TestCreateRelayCandidateErrorPaths(t *testing.T) {
 	t.Run("invalid candidate closes connection", func(t *testing.T) {
 		closed := false
 		agent := newAgent(t)
-		agent.addRelayCandidates(context.Background(), agent.gatherGeneration, relayEndpoint{
+		agent.addRelayCandidates(context.Background(), agent.gatherGeneration, agent.networkTypes, relayEndpoint{
 			network: "bogus-network",
 			address: net.IPv4(10, 0, 0, 4),
 			port:    3478,
@@ -2071,7 +2166,7 @@ func TestCreateRelayCandidateErrorPaths(t *testing.T) {
 		agent := newAgent(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		agent.addRelayCandidates(ctx, agent.gatherGeneration, relayEndpoint{
+		agent.addRelayCandidates(ctx, agent.gatherGeneration, agent.networkTypes, relayEndpoint{
 			network: NetworkTypeUDP4.String(),
 			address: net.IPv4(10, 0, 0, 5),
 			port:    3478,
@@ -2094,14 +2189,14 @@ func TestCreateRelayCandidateErrorPaths(t *testing.T) {
 
 func TestGatherCandidatesLocalTCPMuxSkipsUnboundInterfaces(t *testing.T) {
 	tcpMux := &boundTCPMux{localAddr: &net.TCPAddr{IP: net.ParseIP("203.0.113.10"), Port: 5555}}
-	agent, err := NewAgentWithOptions(WithNet(newHostGatherNet(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})), WithCandidateTypes([]CandidateType{CandidateTypeHost}), WithNetworkTypes([]NetworkType{NetworkTypeTCP4}), WithTCPMux(tcpMux), WithIncludeLoopback(), WithMulticastDNSMode(MulticastDNSModeDisabled))
+	agent, err := NewAgent(WithNet(newHostGatherNet(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})), WithTCPMux(tcpMux), WithIncludeLoopback(), WithMulticastDNSMode(MulticastDNSModeDisabled))
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		require.NoError(t, agent.Close())
 	})
 	require.NoError(t, agent.OnCandidate(func(Candidate) {}))
 
-	agent.gatherCandidatesLocal(context.Background(), []NetworkType{NetworkTypeTCP4}, agent.gatherGeneration, agent.localUfrag)
+	agent.gatherCandidatesLocal(context.Background(), mustGatherConfigForAgent(t, agent, WithNetworkTypes([]NetworkType{NetworkTypeTCP4})), agent.gatherGeneration)
 
 	cands, err := agent.GetLocalCandidates()
 	require.NoError(t, err)
@@ -2111,14 +2206,15 @@ func TestGatherCandidatesLocalTCPMuxSkipsUnboundInterfaces(t *testing.T) {
 func TestGatherCandidatesLocalHostErrorPaths(t *testing.T) {
 	t.Run("UDPMux invalid address closes conn", func(t *testing.T) {
 		mux := newInvalidAddrUDPMux()
-		agent, err := NewAgentWithOptions(WithNet(newHostGatherNet(nil)), WithCandidateTypes([]CandidateType{CandidateTypeHost}), WithNetworkTypes([]NetworkType{NetworkTypeUDP4}), WithUDPMux(mux), WithMulticastDNSMode(MulticastDNSModeDisabled))
+
+		agent, err := NewAgent(WithNet(newHostGatherNet(nil)), WithUDPMux(mux), WithMulticastDNSMode(MulticastDNSModeDisabled))
 		require.NoError(t, err)
 		t.Cleanup(func() {
 			require.NoError(t, agent.Close())
 		})
 		require.NoError(t, agent.OnCandidate(func(Candidate) {}))
 
-		assert.NoError(t, agent.gatherCandidatesLocalUDPMux(context.Background(), agent.gatherGeneration, agent.localUfrag))
+		assert.NoError(t, agent.gatherCandidatesLocalUDPMux(context.Background(), agent.gatherGeneration, agent.localUfrag, agent.mDNSMode))
 
 		assert.True(t, mux.conn.closed)
 		cands, err := agent.GetLocalCandidates()
@@ -2127,7 +2223,7 @@ func TestGatherCandidatesLocalHostErrorPaths(t *testing.T) {
 	})
 
 	t.Run("NewCandidateHost failure logs and closes conn", func(t *testing.T) {
-		agent, err := NewAgentWithOptions(WithNet(newHostGatherNet(nil)), WithCandidateTypes([]CandidateType{CandidateTypeHost}), WithNetworkTypes([]NetworkType{NetworkTypeUDP4}), WithMulticastDNSMode(MulticastDNSModeQueryAndGather))
+		agent, err := NewAgent(WithNet(newHostGatherNet(nil)), WithMulticastDNSMode(MulticastDNSModeQueryAndGather))
 		require.NoError(t, err)
 		t.Cleanup(func() {
 			require.NoError(t, agent.Close())
@@ -2136,7 +2232,7 @@ func TestGatherCandidatesLocalHostErrorPaths(t *testing.T) {
 		agent.includeLoopback = true
 		agent.mDNSName = "invalid-mdns" // no .local suffix -> NewCandidateHost parse fails
 
-		agent.gatherCandidatesLocal(context.Background(), []NetworkType{NetworkTypeUDP4}, agent.gatherGeneration, agent.localUfrag)
+		agent.gatherCandidatesLocal(context.Background(), mustGatherConfigForAgent(t, agent, WithNetworkTypes([]NetworkType{NetworkTypeUDP4})), agent.gatherGeneration)
 
 		cands, err := agent.GetLocalCandidates()
 		require.NoError(t, err)
@@ -2144,7 +2240,7 @@ func TestGatherCandidatesLocalHostErrorPaths(t *testing.T) {
 	})
 
 	t.Run("addCandidate error logs and keeps no candidates", func(t *testing.T) {
-		agent, err := NewAgentWithOptions(WithNet(newHostGatherNet(nil)), WithCandidateTypes([]CandidateType{CandidateTypeHost}), WithNetworkTypes([]NetworkType{NetworkTypeUDP4}), WithMulticastDNSMode(MulticastDNSModeDisabled))
+		agent, err := NewAgent(WithNet(newHostGatherNet(nil)), WithMulticastDNSMode(MulticastDNSModeDisabled))
 		require.NoError(t, err)
 		t.Cleanup(func() {
 			require.NoError(t, agent.Close())
@@ -2154,7 +2250,7 @@ func TestGatherCandidatesLocalHostErrorPaths(t *testing.T) {
 
 		agent.loop.Close()
 
-		agent.gatherCandidatesLocal(context.Background(), []NetworkType{NetworkTypeUDP4}, agent.gatherGeneration, agent.localUfrag)
+		agent.gatherCandidatesLocal(context.Background(), mustGatherConfigForAgent(t, agent, WithNetworkTypes([]NetworkType{NetworkTypeUDP4})), agent.gatherGeneration)
 
 		agent.loop.Run(agent.loop, func(context.Context) { //nolint:errcheck,gosec
 			assert.Empty(t, agent.localCandidates[NetworkTypeUDP4])
@@ -2177,14 +2273,17 @@ func TestMultiTCPMuxUsage(t *testing.T) {
 		}()
 
 		expectedPorts = append(expectedPorts, portFromAddr(t, listener.Addr()))
-		tcpMux := NewTCPMuxDefault(TCPMuxParams{Listener: listener, ReadBufferSize: 8})
+		tcpMux, err := NewTCPMuxDefault(TCPMuxParams{Listener: listener, ReadBufferSize: 8})
+		require.NoError(t, err)
 		defer func() {
 			_ = tcpMux.Close()
 		}()
 		tcpMuxInstances = append(tcpMuxInstances, tcpMux)
 	}
-
-	agent, err := NewAgent(&AgentConfig{NetworkTypes: supportedNetworkTypes(), CandidateTypes: []CandidateType{CandidateTypeHost}, TCPMux: NewMultiTCPMuxDefault(tcpMuxInstances...)})
+	agentGatherOptions := []GatherOption{WithNetworkTypes(supportedNetworkTypes()), WithCandidateTypes([]CandidateType{CandidateTypeHost})}
+	multiMux, err := NewMultiTCPMuxDefault(tcpMuxInstances...)
+	require.NoError(t, err)
+	agent, err := NewAgent(WithTCPMux(multiMux))
 	require.NoError(t, err)
 	defer func() {
 		require.NoError(t, agent.Close())
@@ -2199,7 +2298,7 @@ func TestMultiTCPMuxUsage(t *testing.T) {
 		}
 		candidateCh <- c
 	}))
-	require.NoError(t, agent.GatherCandidates())
+	require.NoError(t, agent.Gather(agentGatherOptions...))
 
 	portFound := make(map[int]bool)
 	for c := range candidateCh {
@@ -2230,11 +2329,12 @@ func TestUniversalUDPMuxUsage(t *testing.T) {
 	numSTUNS := 3
 	urls := []*stun.URI{}
 	for i := range numSTUNS {
-		urls = append(urls, &stun.URI{Scheme: SchemeTypeSTUN, Host: localhostIPStr, Port: 3478 + i})
+		urls = append(urls, &stun.URI{Scheme: stun.SchemeTypeSTUN, Host: localhostIPStr, Port: 3478 + i})
 	}
-
-	agent, err := NewAgent(&AgentConfig{NetworkTypes: supportedNetworkTypes(), Urls: urls, CandidateTypes: []CandidateType{CandidateTypeServerReflexive}, UDPMuxSrflx: udpMuxSrflx})
+	agentGatherOptions := []GatherOption{WithNetworkTypes(supportedNetworkTypes()), WithURLs(urls), WithCandidateTypes([]CandidateType{CandidateTypeServerReflexive})}
+	agent, err := NewAgent(WithUDPMuxSrflx(udpMuxSrflx))
 	require.NoError(t, err)
+
 	var aClosed bool
 	defer func() {
 		if aClosed {
@@ -2252,18 +2352,18 @@ func TestUniversalUDPMuxUsage(t *testing.T) {
 		}
 		t.Log(c.NetworkType(), c.Priority(), c)
 	}))
-	require.NoError(t, agent.GatherCandidates())
+	require.NoError(t, agent.Gather(agentGatherOptions...))
 
 	<-candidateGathered.Done()
 
 	require.NoError(t, agent.Close())
 	aClosed = true
 
-	// Twice because of 2 STUN servers configured
+	// Once for each configured STUN server.
 	require.Equal(t, numSTUNS, udpMuxSrflx.getXORMappedAddrUsedTimes, "expected times that GetXORMappedAddr should be called")
-	// Only Close() removes the ufrag; initialization preserves pre-created mux connections.
+	// The ufrag is removed once when the agent is closed.
 	require.Equal(t, 1, udpMuxSrflx.removeConnByUfragTimes, "expected times that RemoveConnByUfrag should be called")
-	// Twice because of 2 STUN servers configured
+	// Once for each configured STUN server.
 	require.Equal(t, numSTUNS, udpMuxSrflx.getConnForURLTimes, "expected times that GetConnForURL should be called")
 }
 
@@ -2321,202 +2421,6 @@ func TestShouldFilterLocationTracked(t *testing.T) {
 	require.False(t, shouldFilterLocationTracked(net.ParseIP("2001:db8::abcd")))
 	require.False(t, shouldFilterLocationTracked(net.ParseIP("192.0.2.10")))
 	require.False(t, shouldFilterLocationTracked(net.IP{}))
-}
-
-func TestContinualGatheringPolicy(t *testing.T) { //nolint:cyclop
-	// Limit runtime in case of deadlocks
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	loggerFactory := logging.NewDefaultLoggerFactory()
-	loggerFactory.DefaultLogLevel = logging.LogLevelDebug
-
-	t.Run("GatherOnce completes gathering", func(t *testing.T) {
-		agent, err := NewAgent(&AgentConfig{ //nolint:contextcheck
-			NetworkTypes:   []NetworkType{NetworkTypeUDP4},
-			CandidateTypes: []CandidateType{CandidateTypeHost},
-			LoggerFactory:  loggerFactory,
-		})
-		require.NoError(t, err)
-		defer func() {
-			require.NoError(t, agent.Close())
-		}()
-
-		// Set handler to collect candidates
-		candidateCh := make(chan Candidate, 10)
-		err = agent.OnCandidate(func(c Candidate) {
-			if c != nil {
-				select {
-				case candidateCh <- c:
-				default:
-				}
-			}
-		})
-		require.NoError(t, err)
-
-		// Start gathering
-		err = agent.GatherCandidates() //nolint:contextcheck
-		require.NoError(t, err)
-
-		// Wait for gathering to complete
-		gatheringComplete := false
-		timeout := time.After(5 * time.Second)
-		for !gatheringComplete {
-			select {
-			case <-candidateCh:
-				// Got a candidate, continue
-			case <-timeout:
-				assert.Fail(t, "Timeout waiting for gathering to complete")
-			case <-time.After(100 * time.Millisecond):
-				// Check if gathering is complete
-				state, gatherErr := agent.GetGatheringState() //nolint:contextcheck
-				require.NoError(t, gatherErr)
-				if state == GatheringStateComplete {
-					gatheringComplete = true
-				}
-			case <-ctx.Done():
-				assert.Fail(t, "Context timeout")
-			}
-		}
-
-		// Verify gathering state is complete
-		state, err := agent.GetGatheringState() //nolint:contextcheck
-		require.NoError(t, err)
-		assert.Equal(t, GatheringStateComplete, state, "GatherOnce should set state to Complete")
-	})
-
-	t.Run("GatherContinually never completes", func(t *testing.T) {
-		monitorInterval := 500 * time.Millisecond
-		agent, err := NewAgentWithOptions( //nolint:contextcheck
-			WithNetworkTypes([]NetworkType{NetworkTypeUDP4}),
-			WithCandidateTypes([]CandidateType{CandidateTypeHost}),
-			WithContinualGatheringPolicy(GatherContinually),
-			WithNetworkMonitorInterval(monitorInterval),
-		)
-		require.NoError(t, err)
-		defer func() {
-			require.NoError(t, agent.Close())
-		}()
-
-		// Set handler to collect candidates
-		candidateCh := make(chan Candidate, 10)
-		err = agent.OnCandidate(func(c Candidate) {
-			if c != nil {
-				select {
-				case candidateCh <- c:
-				default:
-				}
-			}
-		})
-		require.NoError(t, err)
-
-		// Start gathering
-		err = agent.GatherCandidates() //nolint:contextcheck
-		require.NoError(t, err)
-
-		// Wait for initial candidates
-		select {
-		case <-candidateCh:
-			// Got at least one candidate
-		case <-time.After(5 * time.Second):
-			assert.Fail(t, "Timeout waiting for initial candidates")
-		case <-ctx.Done():
-			assert.Fail(t, "Context timeout")
-		}
-
-		// Wait to ensure gathering doesn't complete
-		time.Sleep(1 * time.Second)
-
-		// Verify gathering state is still gathering
-		state, err := agent.GetGatheringState() //nolint:contextcheck
-		require.NoError(t, err)
-		assert.Equal(t, GatheringStateGathering, state, "GatherContinually should keep state as Gathering")
-	})
-
-	t.Run("Network monitoring interval is configurable", func(t *testing.T) {
-		customInterval := 100 * time.Millisecond
-		agent, err := NewAgentWithOptions(WithNetworkTypes([]NetworkType{NetworkTypeUDP4}), WithCandidateTypes([]CandidateType{CandidateTypeHost}), WithContinualGatheringPolicy(GatherContinually), WithNetworkMonitorInterval(customInterval))
-		require.NoError(t, err)
-		defer func() {
-			require.NoError(t, agent.Close())
-		}()
-
-		// Verify the interval was set
-		assert.Equal(t, customInterval, agent.networkMonitorInterval)
-	})
-
-	t.Run("Default network monitoring interval", func(t *testing.T) {
-		agent, err := NewAgentWithOptions(WithNetworkTypes([]NetworkType{NetworkTypeUDP4}), WithCandidateTypes([]CandidateType{CandidateTypeHost}), WithContinualGatheringPolicy(GatherContinually))
-		require.NoError(t, err)
-		defer func() {
-			require.NoError(t, agent.Close())
-		}()
-
-		// Verify default interval is 2 seconds
-		assert.Equal(t, 2*time.Second, agent.networkMonitorInterval)
-	})
-}
-
-func TestNetworkChangeDetection(t *testing.T) {
-	// Limit runtime in case of deadlocks
-	report := test.CheckRoutines(t)
-	defer report()
-
-	loggerFactory := logging.NewDefaultLoggerFactory()
-	loggerFactory.DefaultLogLevel = logging.LogLevelDebug
-
-	t.Run("detectNetworkChanges identifies new interfaces", func(t *testing.T) {
-		customInterval := 100 * time.Millisecond
-		agent, err := NewAgentWithOptions(WithNetworkTypes([]NetworkType{NetworkTypeUDP4}), WithCandidateTypes([]CandidateType{CandidateTypeHost}), WithContinualGatheringPolicy(GatherContinually), WithNetworkMonitorInterval(customInterval))
-		require.NoError(t, err)
-		defer func() {
-			require.NoError(t, agent.Close())
-		}()
-
-		// Initialize the last known interfaces
-		_, addrs, err := localInterfaces(agent.net, agent.interfaceFilter, agent.ipFilter, agent.networkTypes, agent.includeLoopback)
-		require.NoError(t, err)
-
-		for _, info := range addrs {
-			agent.lastKnownInterfaces[info.addr.String()] = info.addr
-		}
-
-		// First check should return false (no changes)
-		hasChanges := agent.detectNetworkChanges()
-		assert.False(t, hasChanges, "Should not detect changes when interfaces haven't changed")
-
-		// Simulate a removed interface by clearing the last known interfaces
-		// and then checking again
-		if len(agent.lastKnownInterfaces) > 0 {
-			// Remove one interface from the map to simulate change
-			for key := range agent.lastKnownInterfaces {
-				delete(agent.lastKnownInterfaces, key)
-
-				break
-			}
-
-			// This should detect a change
-			hasChanges = agent.detectNetworkChanges()
-			assert.True(t, hasChanges, "Should detect changes when interfaces are different")
-		}
-	})
-}
-
-func TestContinualGatheringPolicyString(t *testing.T) {
-	tests := []struct {
-		policy   ContinualGatheringPolicy
-		expected string
-	}{
-		{GatherOnce, "gather_once"},
-		{GatherContinually, "gather_continually"},
-		{ContinualGatheringPolicy(99), "unknown"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.expected, func(t *testing.T) {
-			assert.Equal(t, tt.expected, tt.policy.String())
-		})
-	}
 }
 
 type stubPacketConn struct {
@@ -2629,18 +2533,19 @@ func TestGatherUsesStartingUfragAcrossRestart(t *testing.T) {
 	defer test.TimeOut(5 * time.Second).Stop()
 
 	mux := newGatedUDPMux(&net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 4000})
-	agent, err := NewAgentWithOptions(WithNet(newHostGatherNet(&net.UDPAddr{IP: net.IPv4(10, 0, 0, 1)})), WithNetworkTypes([]NetworkType{NetworkTypeUDP4}), WithCandidateTypes([]CandidateType{CandidateTypeHost}), WithUDPMux(mux), WithMulticastDNSMode(MulticastDNSModeDisabled))
+	agentGatherOptions := []GatherOption{WithNetworkTypes([]NetworkType{NetworkTypeUDP4}), WithCandidateTypes([]CandidateType{CandidateTypeHost})}
+	agent, err := NewAgent(WithNet(newHostGatherNet(&net.UDPAddr{IP: net.IPv4(10, 0, 0, 1)})), WithUDPMux(mux), WithMulticastDNSMode(MulticastDNSModeDisabled))
 	require.NoError(t, err)
 	defer func() { require.NoError(t, agent.Close()) }()
 	defer mux.Release()
 
+	require.NoError(t, agent.OnCandidate(func(Candidate) {}))
+	require.NoError(t, agent.Gather(agentGatherOptions...))
 	startingUfrag, _, err := agent.GetLocalUserCredentials()
 	require.NoError(t, err)
-	require.NoError(t, agent.OnCandidate(func(Candidate) {}))
-	require.NoError(t, agent.GatherCandidates())
 	<-mux.gathering
 
-	require.NoError(t, agent.Restart("", ""))
+	require.NoError(t, agent.Gather(WithCandidateTypes(nil), WithLocalCredentials("", "")))
 	mux.Release()
 	require.Equal(t, startingUfrag, <-mux.ufrag)
 }
@@ -2700,12 +2605,17 @@ func TestTURNContext(t *testing.T) {
 		assert.NoError(t, listener.Close())
 		turnPacketSeenDone()
 	}()
-
-	agent, err := NewAgent(&AgentConfig{NetworkTypes: supportedNetworkTypes(), Urls: []*stun.URI{{Scheme: stun.SchemeTypeTURN, Proto: stun.ProtoTypeUDP, Host: localhostIPStr, Port: portFromAddr(t, listener.LocalAddr()), Username: "username", Password: "password"}}, CandidateTypes: []CandidateType{CandidateTypeRelay}})
+	agentGatherOptions := []GatherOption{
+		WithNetworkTypes(supportedNetworkTypes()),
+		WithURLs([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Proto: stun.ProtoTypeUDP, Host: localhostIPStr, Port: portFromAddr(t, listener.LocalAddr()), Username: "username", Password: "password"}}),
+		WithCandidateTypes([]CandidateType{CandidateTypeRelay}),
+	}
+	agent, err := NewAgent()
 	require.NoError(t, err)
+
 	require.NoError(t, agent.OnCandidate(func(Candidate) {}))
 
-	require.NoError(t, agent.GatherCandidates())
+	require.NoError(t, agent.Gather(agentGatherOptions...))
 	<-turnPacketSeen.Done()
 	assert.NoError(t, agent.Close())
 }
@@ -2723,11 +2633,8 @@ func TestAddressRewritePortSrflx(t *testing.T) {
 	}
 
 	udpMuxSrflx := newMockUniversalUDPMux([]net.Addr{relatedAddr}, srflxAddr)
-
-	agent, err := NewAgentWithOptions(
+	agent, err := NewAgent(
 		WithNet(newStubNet(t)),
-		WithNetworkTypes([]NetworkType{NetworkTypeUDP4}),
-		WithCandidateTypes([]CandidateType{CandidateTypeServerReflexive}),
 		WithUDPMuxSrflx(udpMuxSrflx),
 		WithAddressRewriteRules(AddressRewriteRule{
 			External:        []string{"203.0.113.5"},
@@ -2761,11 +2668,12 @@ func TestAddressRewritePortSrflx(t *testing.T) {
 
 func TestAddressRewritePort(t *testing.T) {
 	mux := newMockUDPMux([]net.Addr{&net.UDPAddr{IP: net.IP{10, 0, 0, 1}, Port: 1234}})
-
-	agent, err := NewAgentWithOptions(
-		WithNet(newStubNet(t)),
+	agentGatherOptions := []GatherOption{
 		WithCandidateTypes([]CandidateType{CandidateTypeHost}),
 		WithNetworkTypes([]NetworkType{NetworkTypeUDP4}),
+	}
+	agent, err := NewAgent(
+		WithNet(newStubNet(t)),
 		WithUDPMux(mux),
 		WithMulticastDNSMode(MulticastDNSModeDisabled),
 		WithAddressRewriteRules(AddressRewriteRule{
@@ -2791,7 +2699,7 @@ func TestAddressRewritePort(t *testing.T) {
 		candidates <- candidate
 	}))
 
-	require.NoError(t, agent.GatherCandidates())
+	require.NoError(t, agent.Gather(agentGatherOptions...))
 	candidate, ok := <-candidates
 	require.True(t, ok)
 	assert.Equal(t, "203.0.113.1", candidate.Address())
@@ -2799,4 +2707,1021 @@ func TestAddressRewritePort(t *testing.T) {
 	assert.Equal(t, CandidateTypeHost, candidate.Type())
 	_, ok = <-candidates
 	require.False(t, ok)
+}
+
+func TestVNetGather(t *testing.T) { //nolint:cyclop
+	defer test.CheckRoutines(t)()
+
+	loggerFactory := logging.NewDefaultLoggerFactory()
+
+	t.Run("No local IP address", func(t *testing.T) {
+		n, err := vnet.NewNet(&vnet.NetConfig{})
+		require.NoError(t, err)
+
+		a, err := NewAgent(WithNet(n))
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, a.Close())
+		}()
+
+		_, localIPs, err := localInterfaces(a.net, a.interfaceFilter, a.hostIPFilter(), []NetworkType{NetworkTypeUDP4}, false)
+		require.Len(t, localIPs, 0)
+		require.NoError(t, err)
+	})
+
+	t.Run("Gather a dynamic IP address", func(t *testing.T) {
+		cider := "1.2.3.0/24"
+		_, ipNet, err := net.ParseCIDR(cider)
+		require.NoError(t, err)
+
+		router, err := vnet.NewRouter(&vnet.RouterConfig{CIDR: cider, LoggerFactory: loggerFactory})
+		require.NoError(t, err)
+
+		nw, err := vnet.NewNet(&vnet.NetConfig{})
+		require.NoError(t, err)
+
+		require.NoError(t, router.AddNet(nw))
+
+		a, err := NewAgent(WithNet(nw))
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, a.Close())
+		}()
+
+		_, localAddrs, err := localInterfaces(a.net, a.interfaceFilter, a.hostIPFilter(), []NetworkType{NetworkTypeUDP4}, false)
+		require.Len(t, localAddrs, 1)
+		require.NoError(t, err)
+
+		for _, addr := range localAddrs {
+			require.False(t, addr.addr.IsLoopback())
+			require.True(t, ipNet.Contains(addr.addr.AsSlice()))
+		}
+	})
+
+	t.Run("listenUDP", func(t *testing.T) {
+		router, err := vnet.NewRouter(&vnet.RouterConfig{CIDR: "1.2.3.0/24", LoggerFactory: loggerFactory})
+		require.NoError(t, err)
+
+		nw, err := vnet.NewNet(&vnet.NetConfig{})
+		require.NoError(t, err)
+
+		require.NoError(t, router.AddNet(nw))
+
+		agent, err := NewAgent(WithNet(nw))
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, agent.Close())
+		}()
+
+		_, localAddrs, err := localInterfaces(agent.net, agent.interfaceFilter, agent.hostIPFilter(), []NetworkType{NetworkTypeUDP4}, false)
+		require.NotEqual(t, 0, len(localAddrs))
+		require.NoError(t, err)
+
+		ip := localAddrs[0].addr.AsSlice()
+
+		conn, err := listenUDPInPortRange(agent.net, agent.log, 0, 0, udp, &net.UDPAddr{IP: ip, Port: 0})
+		require.NoError(t, err)
+		require.NotNil(t, conn)
+		require.NoError(t, conn.Close())
+
+		_, err = listenUDPInPortRange(agent.net, agent.log, 4999, 5000, udp, &net.UDPAddr{IP: ip, Port: 0})
+		require.ErrorIs(t, ErrPort, err)
+
+		conn, err = listenUDPInPortRange(agent.net, agent.log, 5000, 5000, udp, &net.UDPAddr{IP: ip, Port: 0})
+		require.NoError(t, err)
+		require.NotNil(t, conn)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
+
+		_, port, err := net.SplitHostPort(conn.LocalAddr().String())
+
+		require.NoError(t, err)
+		require.Equal(t, "5000", port)
+	})
+}
+
+func gatherForRewriteTest(t *testing.T, agent *Agent, options ...GatherOption) []Candidate {
+	t.Helper()
+
+	done := make(chan struct{})
+	var mu sync.Mutex
+	var emitted []string
+	require.NoError(t, agent.OnCandidate(func(candidate Candidate) {
+		mu.Lock()
+		defer mu.Unlock()
+		if candidate == nil {
+			close(done)
+
+			return
+		}
+		emitted = append(emitted, candidate.Marshal())
+	}))
+	require.NoError(t, agent.Gather(options...))
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "candidate gathering did not complete")
+	}
+	candidates, err := agent.GetLocalCandidates()
+	require.NoError(t, err)
+	stored := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		stored = append(stored, candidate.Marshal())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	require.ElementsMatch(t, emitted, stored, "callbacks must report every stored candidate")
+
+	return candidates
+}
+
+func TestVNetGatherNAT1To1SocketAddresses(t *testing.T) {
+	defer test.CheckRoutines(t)()
+
+	router, err := vnet.NewRouter(&vnet.RouterConfig{CIDR: "10.0.0.0/24", LoggerFactory: logging.NewDefaultLoggerFactory()})
+	require.NoError(t, err)
+	nw, err := vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{"10.0.0.1", "10.0.0.2"}})
+	require.NoError(t, err)
+	require.NoError(t, router.AddNet(nw))
+	agentGatherOptions := []GatherOption{
+		WithNetworkTypes([]NetworkType{NetworkTypeUDP4}),
+		WithCandidateTypes([]CandidateType{CandidateTypeHost}),
+	}
+	agent, err := NewAgent(
+		WithNet(nw),
+		WithMulticastDNSMode(MulticastDNSModeDisabled),
+		WithAddressRewriteRules(AddressRewriteRule{External: []string{"1.2.3.4"}, Local: "10.0.0.1"}, AddressRewriteRule{External: []string{"1.2.3.5"}, Local: "10.0.0.2"}),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, agent.Close()) }()
+
+	candidates := gatherForRewriteTest(t, agent, agentGatherOptions...)
+	require.Len(t, candidates, 2)
+	want := map[string]string{"1.2.3.4": "10.0.0.1", "1.2.3.5": "10.0.0.2"}
+	for _, candidate := range candidates {
+		host, ok := candidate.(*CandidateHost)
+		require.True(t, ok)
+		localAddr, ok := host.conn.LocalAddr().(*net.UDPAddr)
+		require.True(t, ok)
+		require.Contains(t, want, candidate.Address())
+		require.Equal(t, want[candidate.Address()], localAddr.IP.String())
+		require.Equal(t, localAddr.Port, candidate.Port())
+		delete(want, candidate.Address())
+	}
+	require.Empty(t, want)
+}
+
+func TestGatherAddressRewriteSrflxModes(t *testing.T) {
+	defer test.CheckRoutines(t)()
+
+	router, err := vnet.NewRouter(&vnet.RouterConfig{CIDR: "10.0.0.0/24", LoggerFactory: logging.NewDefaultLoggerFactory()})
+	require.NoError(t, err)
+	nw, err := vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{"10.0.0.1"}})
+	require.NoError(t, err)
+	require.NoError(t, router.AddNet(nw))
+
+	for _, testCase := range []struct {
+		name string
+		mode AddressRewriteMode
+	}{
+		{name: "append", mode: AddressRewriteAppend},
+		{name: "replace", mode: AddressRewriteReplace},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			mux := newMockUniversalUDPMux([]net.Addr{&net.UDPAddr{IP: net.ParseIP("10.0.0.1"), Port: 2345}}, &stun.XORMappedAddress{IP: net.ParseIP("198.51.100.10"), Port: 5000})
+			agentGatherOptions := []GatherOption{
+				WithNetworkTypes([]NetworkType{NetworkTypeUDP4}),
+				WithCandidateTypes([]CandidateType{CandidateTypeServerReflexive}),
+				WithURLs([]*stun.URI{{Scheme: stun.SchemeTypeSTUN, Host: "127.0.0.1", Port: 3478}}),
+			}
+			agent, err := NewAgent(
+				WithNet(nw),
+				WithMulticastDNSMode(MulticastDNSModeDisabled),
+				WithUDPMuxSrflx(mux),
+				WithAddressRewriteRules(AddressRewriteRule{External: []string{"203.0.113.50"}, AsCandidateType: CandidateTypeServerReflexive, Mode: testCase.mode}),
+			)
+			require.NoError(t, err)
+
+			defer func() { require.NoError(t, agent.Close()) }()
+
+			candidates := gatherForRewriteTest(t, agent, agentGatherOptions...)
+			addresses := make([]string, 0, len(candidates))
+			for _, candidate := range candidates {
+				require.Equal(t, CandidateTypeServerReflexive, candidate.Type())
+				addresses = append(addresses, candidate.Address())
+			}
+			expected := []string{"203.0.113.50"}
+			if testCase.mode == AddressRewriteAppend {
+				expected = append(expected, "198.51.100.10")
+				require.Equal(t, 1, mux.connCount(), "append must still use STUN")
+			} else {
+				require.Zero(t, mux.connCount(), "replace must skip STUN")
+			}
+			require.ElementsMatch(t, expected, addresses)
+		})
+	}
+}
+
+func TestVNetGatherWithInterfaceFilter(t *testing.T) {
+	defer test.CheckRoutines(t)()
+
+	loggerFactory := logging.NewDefaultLoggerFactory()
+	router, err := vnet.NewRouter(&vnet.RouterConfig{CIDR: "1.2.3.0/24", LoggerFactory: loggerFactory})
+	require.NoError(t, err)
+
+	nw, err := vnet.NewNet(&vnet.NetConfig{})
+	require.NoError(t, err)
+	require.NoError(t, router.AddNet(nw))
+
+	t.Run("InterfaceFilter should exclude the interface", func(t *testing.T) {
+		agent, err := NewAgent(WithNet(nw), WithInterfaceFilter(func(interfaceName string) (keep bool) {
+			require.Equal(t, "eth0", interfaceName)
+
+			return false
+		}))
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, agent.Close())
+		}()
+
+		_, localIPs, err := localInterfaces(agent.net, agent.interfaceFilter, agent.hostIPFilter(), []NetworkType{NetworkTypeUDP4}, false)
+		require.NoError(t, err)
+		require.Len(t, localIPs, 0)
+	})
+
+	t.Run("IPFilter should exclude the IP", func(t *testing.T) {
+		agent, err := NewAgent(WithNet(nw), WithIPFilter(func(params IPFilterInfo) (keep bool) {
+			ip := params.IP
+			require.Equal(t, net.IP{1, 2, 3, 1}, ip)
+
+			return false
+		}))
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, agent.Close())
+		}()
+
+		_, localIPs, err := localInterfaces(agent.net, agent.interfaceFilter, agent.hostIPFilter(), []NetworkType{NetworkTypeUDP4}, false)
+		require.NoError(t, err)
+		require.Len(t, localIPs, 0)
+	})
+
+	t.Run("InterfaceFilter should not exclude the interface", func(t *testing.T) {
+		agent, err := NewAgent(WithNet(nw), WithInterfaceFilter(func(interfaceName string) (keep bool) {
+			require.Equal(t, "eth0", interfaceName)
+
+			return true
+		}))
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, agent.Close())
+		}()
+
+		_, localIPs, err := localInterfaces(agent.net, agent.interfaceFilter, agent.hostIPFilter(), []NetworkType{NetworkTypeUDP4}, false)
+		require.NoError(t, err)
+		require.Len(t, localIPs, 1)
+	})
+}
+
+func TestGatherRelayWithVNet(t *testing.T) {
+	defer test.CheckRoutines(t)()
+
+	loggerFactory := logging.NewDefaultLoggerFactory()
+
+	router, err := vnet.NewRouter(&vnet.RouterConfig{CIDR: "10.0.0.0/24", LoggerFactory: loggerFactory})
+	require.NoError(t, err)
+
+	clientNet, err := vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{"10.0.0.2"}})
+	require.NoError(t, err)
+
+	serverNet, err := vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{"10.0.0.3"}})
+	require.NoError(t, err)
+
+	require.NoError(t, router.AddNet(clientNet))
+	require.NoError(t, router.AddNet(serverNet))
+	require.NoError(t, router.Start())
+	defer func() {
+		require.NoError(t, router.Stop())
+	}()
+
+	turnAddr := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 3), Port: 3478}
+	serverConn, err := serverNet.ListenPacket("udp4", turnAddr.String())
+	require.NoError(t, err)
+
+	relayGenerator := &turn.RelayAddressGeneratorStatic{RelayAddress: turnAddr.IP, Address: turnAddr.IP.String(), Net: serverNet}
+
+	const (
+		turnRealm = "pion.ly"
+		turnUser  = "user"
+		turnPass  = "pass"
+	)
+
+	server, err := turn.NewServer(turn.ServerConfig{
+		LoggerFactory:     loggerFactory,
+		Realm:             turnRealm,
+		PacketConnConfigs: []turn.PacketConnConfig{{PacketConn: serverConn, RelayAddressGenerator: relayGenerator}},
+		AuthHandler: func(ra *turn.RequestAttributes) (userID string, key []byte, ok bool) {
+			if ra.Username != turnUser {
+				return "", nil, false
+			}
+
+			return ra.Username, turn.GenerateAuthKey(ra.Username, ra.Realm, turnPass), true
+		},
+	})
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, server.Close())
+	}()
+	agentGatherOptions := []GatherOption{
+		WithNetworkTypes([]NetworkType{NetworkTypeUDP4}),
+		WithCandidateTypes([]CandidateType{CandidateTypeRelay}),
+		WithURLs([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Host: turnAddr.IP.String(), Port: turnAddr.Port, Username: turnUser, Password: turnPass, Proto: stun.ProtoTypeUDP}}),
+	}
+	agent, err := NewAgent(
+		WithNet(clientNet),
+		WithMulticastDNSMode(MulticastDNSModeDisabled),
+	)
+	require.NoError(t, err)
+
+	defer func() {
+		require.NoError(t, agent.Close())
+	}()
+
+	relayCandidates := make(chan Candidate, 1)
+	done := make(chan struct{})
+	require.NoError(t, agent.OnCandidate(func(c Candidate) {
+		if c == nil {
+			close(done)
+
+			return
+		}
+
+		if c.Type() == CandidateTypeRelay {
+			select {
+			case relayCandidates <- c:
+			default:
+			}
+		}
+	}))
+
+	require.NoError(t, agent.Gather(agentGatherOptions...))
+
+	select {
+	case cand := <-relayCandidates:
+		require.Equal(t, CandidateTypeRelay, cand.Type())
+		require.Equal(t, "10.0.0.3", cand.Address())
+	case <-done:
+		require.Fail(t, "gathering finished without relay candidate")
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "timeout waiting for relay candidate")
+	}
+}
+
+func TestVNetGather_TURNConnectionLeak(t *testing.T) {
+	defer test.CheckRoutines(t)()
+
+	turnServerURL := &stun.URI{Scheme: stun.SchemeTypeTURN, Host: vnetSTUNServerIP, Port: vnetSTUNServerPort, Username: "user", Password: "pass", Proto: stun.ProtoTypeUDP}
+
+	// buildVNet with a Symmetric NATs for both LANs
+	natType := &vnet.NATType{MappingBehavior: vnet.EndpointAddrPortDependent, FilteringBehavior: vnet.EndpointAddrPortDependent}
+	v, err := buildVNet(natType, natType)
+
+	require.NoError(t, err, "should succeed")
+	defer v.close()
+	cfg0GatherOptions := []GatherOption{WithURLs([]*stun.URI{turnServerURL}), WithNetworkTypes(supportedNetworkTypes())}
+	cfg0 := []AgentOption{WithMulticastDNSMode(MulticastDNSModeDisabled), WithAddressRewriteRules(AddressRewriteRule{External: []string{vnetGlobalIPA}, AsCandidateType: CandidateTypeHost}), WithNet(v.net0)}
+	aAgent, err := NewAgent(cfg0...)
+	require.NoError(t, err, "should succeed")
+
+	defer func() {
+		// Assert relay conn leak on close.
+		require.NoError(t, aAgent.Close())
+	}()
+
+	aAgent.gatherCandidatesRelay(context.Background(), mustGatherConfigForAgent(t, aAgent, cfg0GatherOptions...), aAgent.gatherGeneration)
+}
+
+var errFirewallBlocked = errors.New("firewall blocked protocol")
+
+type firewallNet struct {
+	allowUDP bool
+	allowTCP bool
+
+	mu             sync.Mutex
+	listenUDPCalls int
+	listenPktCalls int
+	dialUDPCalls   int
+	dialTCPCalls   int
+	listenPktAddrs []string
+	listenPktNets  []string
+	listenUDPNets  []string
+	listenUDPAddrs []string
+	dialUDPNets    []string
+	dialTCPNets    []string
+}
+
+func newFirewallNet(allowUDP, allowTCP bool) *firewallNet {
+	return &firewallNet{allowUDP: allowUDP, allowTCP: allowTCP}
+}
+
+func (n *firewallNet) ListenPacket(network, address string) (net.PacketConn, error) {
+	n.mu.Lock()
+	n.listenPktCalls++
+	n.listenPktNets = append(n.listenPktNets, network)
+	n.listenPktAddrs = append(n.listenPktAddrs, address)
+	n.mu.Unlock()
+
+	if isUDPNetworkName(network) {
+		if !n.allowUDP {
+			return nil, errFirewallBlocked
+		}
+
+		udpAddr, err := net.ResolveUDPAddr(network, address)
+		if err != nil {
+			return nil, err
+		}
+
+		return newStubPacketConn(udpAddr), nil
+	}
+
+	if isTCPNetworkName(network) && !n.allowTCP {
+		return nil, errFirewallBlocked
+	}
+
+	return nil, transport.ErrNotSupported
+}
+
+func (n *firewallNet) ListenUDP(network string, laddr *net.UDPAddr) (transport.UDPConn, error) {
+	n.mu.Lock()
+	n.listenUDPCalls++
+	n.listenUDPNets = append(n.listenUDPNets, network)
+	if laddr != nil {
+		n.listenUDPAddrs = append(n.listenUDPAddrs, laddr.String())
+	} else {
+		n.listenUDPAddrs = append(n.listenUDPAddrs, "")
+	}
+	n.mu.Unlock()
+
+	if !n.allowUDP {
+		return nil, errFirewallBlocked
+	}
+
+	if laddr == nil {
+		laddr = &net.UDPAddr{IP: net.IPv4zero, Port: 0}
+	}
+
+	return net.ListenUDP(network, laddr) //nolint:wrapcheck
+}
+
+func (n *firewallNet) ListenTCP(string, *net.TCPAddr) (transport.TCPListener, error) {
+	return nil, transport.ErrNotSupported
+}
+
+func (n *firewallNet) Dial(string, string) (net.Conn, error) {
+	return nil, transport.ErrNotSupported
+}
+
+func (n *firewallNet) DialUDP(network string, laddr, raddr *net.UDPAddr) (transport.UDPConn, error) {
+	n.mu.Lock()
+	n.dialUDPCalls++
+	n.dialUDPNets = append(n.dialUDPNets, network)
+	n.mu.Unlock()
+
+	if !n.allowUDP {
+		return nil, errFirewallBlocked
+	}
+
+	return net.DialUDP(network, laddr, raddr) //nolint:wrapcheck
+}
+
+func (n *firewallNet) DialTCP(network string, laddr, raddr *net.TCPAddr) (transport.TCPConn, error) {
+	n.mu.Lock()
+	n.dialTCPCalls++
+	n.dialTCPNets = append(n.dialTCPNets, network)
+	n.mu.Unlock()
+
+	if !n.allowTCP {
+		return nil, errFirewallBlocked
+	}
+
+	return net.DialTCP(network, laddr, raddr) //nolint:wrapcheck
+}
+
+func (n *firewallNet) ResolveIPAddr(network, address string) (*net.IPAddr, error) {
+	return net.ResolveIPAddr(network, address)
+}
+
+func (n *firewallNet) ResolveUDPAddr(network, address string) (*net.UDPAddr, error) {
+	return net.ResolveUDPAddr(network, address)
+}
+
+func (n *firewallNet) ResolveTCPAddr(network, address string) (*net.TCPAddr, error) {
+	return net.ResolveTCPAddr(network, address)
+}
+
+func (n *firewallNet) Interfaces() ([]*transport.Interface, error) {
+	iface := transport.NewInterface(net.Interface{Index: 1, MTU: 1500, Name: "fw0", Flags: net.FlagUp | net.FlagLoopback})
+	iface.AddAddress(&net.IPNet{IP: net.IPv4(127, 0, 0, 1), Mask: net.CIDRMask(8, 32)})
+
+	return []*transport.Interface{iface}, nil
+}
+
+func (n *firewallNet) InterfaceByIndex(index int) (*transport.Interface, error) {
+	ifaces, err := n.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+
+	for _, iface := range ifaces {
+		if iface.Index == index {
+			return iface, nil
+		}
+	}
+
+	return nil, transport.ErrInterfaceNotFound
+}
+
+func (n *firewallNet) InterfaceByName(name string) (*transport.Interface, error) {
+	ifaces, err := n.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+
+	for _, iface := range ifaces {
+		if iface.Name == name {
+			return iface, nil
+		}
+	}
+
+	return nil, transport.ErrInterfaceNotFound
+}
+
+func (n *firewallNet) CreateDialer(*net.Dialer) transport.Dialer {
+	return nil
+}
+
+func (n *firewallNet) CreateListenConfig(*net.ListenConfig) transport.ListenConfig {
+	return nil
+}
+
+func (n *firewallNet) counts() (listenUDP, listenPacket, dialUDP, dialTCP int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	return n.listenUDPCalls, n.listenPktCalls, n.dialUDPCalls, n.dialTCPCalls
+}
+
+type firewallProxyDialer struct {
+	allowTCP bool
+
+	mu        sync.Mutex
+	dialCalls int
+}
+
+func (d *firewallProxyDialer) Dial(network, _ string) (net.Conn, error) {
+	d.mu.Lock()
+	d.dialCalls++
+	d.mu.Unlock()
+
+	if !isTCPNetworkName(network) || !d.allowTCP {
+		return nil, errFirewallBlocked
+	}
+
+	return &matrixTCPConn{local: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 50000}, remote: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3478}}, nil
+}
+
+func (d *firewallProxyDialer) count() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	return d.dialCalls
+}
+
+type matrixTCPConn struct {
+	local  net.Addr
+	remote net.Addr
+}
+
+func (c *matrixTCPConn) Read([]byte) (int, error)         { return 0, io.EOF }
+func (c *matrixTCPConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (c *matrixTCPConn) Close() error                     { return nil }
+func (c *matrixTCPConn) LocalAddr() net.Addr              { return c.local }
+func (c *matrixTCPConn) RemoteAddr() net.Addr             { return c.remote }
+func (c *matrixTCPConn) SetDeadline(time.Time) error      { return nil }
+func (c *matrixTCPConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *matrixTCPConn) SetWriteDeadline(time.Time) error { return nil }
+
+func isUDPNetworkName(network string) bool {
+	return strings.HasPrefix(network, "udp")
+}
+
+func isTCPNetworkName(network string) bool {
+	return strings.HasPrefix(network, "tcp")
+}
+
+func mustGatherConfig(tb testing.TB, options ...GatherOption) *gatherConfig {
+	tb.Helper()
+	config, err := newGatherConfig(options...)
+	require.NoError(tb, err)
+
+	return config
+}
+
+func gatherAndCollectCandidates(t *testing.T, agent *Agent, options ...GatherOption) []Candidate {
+	t.Helper()
+
+	var (
+		mu         sync.Mutex
+		candidates []Candidate
+		done       = make(chan struct{})
+	)
+
+	require.NoError(t, agent.OnCandidate(func(c Candidate) {
+		if c == nil {
+			close(done)
+
+			return
+		}
+
+		mu.Lock()
+		candidates = append(candidates, c)
+		mu.Unlock()
+	}))
+
+	require.NoError(t, agent.Gather(options...))
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		assert.FailNow(t, "candidate gathering did not finish in time")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	out := make([]Candidate, len(candidates))
+	copy(out, candidates)
+
+	return out
+}
+
+func TestTransportFilteringRelayMatrix(t *testing.T) { // nolint:cyclop
+	defer test.CheckRoutines(t)()
+
+	type testCase struct {
+		name string
+
+		allowUDP bool
+		allowTCP bool
+
+		networkTypes []NetworkType
+		turnScheme   stun.SchemeType
+		turnProto    stun.ProtoType
+		turnAllowed  []NetworkType
+
+		expectFactoryMinCalls int
+		expectRelayCandidate  bool
+	}
+
+	testCases := []testCase{
+		{name: "tcp-only firewall with udp relay config and TURN/TCP gathers relay", allowUDP: false, allowTCP: true, networkTypes: []NetworkType{NetworkTypeUDP4}, turnScheme: stun.SchemeTypeTURN, turnProto: stun.ProtoTypeTCP, expectFactoryMinCalls: 1, expectRelayCandidate: true},
+		{name: "udp-only firewall with udp-only config and TURN/UDP gathers relay", allowUDP: true, allowTCP: false, networkTypes: []NetworkType{NetworkTypeUDP4}, turnScheme: stun.SchemeTypeTURN, turnProto: stun.ProtoTypeUDP, expectFactoryMinCalls: 1, expectRelayCandidate: true},
+		{name: "tcp-only candidate config skips relay gathering", allowUDP: false, allowTCP: true, networkTypes: []NetworkType{NetworkTypeTCP4}, turnScheme: stun.SchemeTypeTURN, turnProto: stun.ProtoTypeUDP, expectFactoryMinCalls: 0, expectRelayCandidate: false},
+		{name: "udp relay config with TURN/TCP fails when tcp blocked by firewall", allowUDP: true, allowTCP: false, networkTypes: []NetworkType{NetworkTypeUDP4}, turnScheme: stun.SchemeTypeTURN, turnProto: stun.ProtoTypeTCP, expectFactoryMinCalls: 0, expectRelayCandidate: false},
+		{name: "tcp-only firewall with udp relay config and TURNS/TCP gathers relay", allowUDP: false, allowTCP: true, networkTypes: []NetworkType{NetworkTypeUDP4}, turnScheme: stun.SchemeTypeTURNS, turnProto: stun.ProtoTypeTCP, expectFactoryMinCalls: 1, expectRelayCandidate: true},
+		{name: "tcp-only config with TURN URL without transport param defaults to UDP and is filtered", allowUDP: false, allowTCP: true, networkTypes: []NetworkType{NetworkTypeTCP4}, turnScheme: stun.SchemeTypeTURN, turnProto: stun.ProtoTypeUnknown, expectFactoryMinCalls: 0, expectRelayCandidate: false},
+		{name: "udp-only config with TURN URL without transport param defaults to UDP and gathers relay", allowUDP: true, allowTCP: false, networkTypes: []NetworkType{NetworkTypeUDP4}, turnScheme: stun.SchemeTypeTURN, turnProto: stun.ProtoTypeUnknown, expectFactoryMinCalls: 1, expectRelayCandidate: true},
+		{name: "udp relay config with TURNS URL without transport param defaults to TCP and gathers relay", allowUDP: false, allowTCP: true, networkTypes: []NetworkType{NetworkTypeUDP4}, turnScheme: stun.SchemeTypeTURNS, turnProto: stun.ProtoTypeUnknown, expectFactoryMinCalls: 1, expectRelayCandidate: true},
+		{name: "udp-only config with TURNS URL without transport param defaults to TCP and is filtered", allowUDP: true, allowTCP: false, networkTypes: []NetworkType{NetworkTypeUDP4}, turnScheme: stun.SchemeTypeTURNS, turnProto: stun.ProtoTypeUnknown, expectFactoryMinCalls: 0, expectRelayCandidate: false},
+		{name: "TURN/TCP URL blocked by TURN transport option allowing UDP only", allowUDP: false, allowTCP: true, networkTypes: []NetworkType{NetworkTypeUDP4}, turnScheme: stun.SchemeTypeTURN, turnProto: stun.ProtoTypeTCP, turnAllowed: []NetworkType{NetworkTypeUDP4}, expectFactoryMinCalls: 0, expectRelayCandidate: false},
+		{name: "TURNS default TCP allowed by TURN transport option", allowUDP: false, allowTCP: true, networkTypes: []NetworkType{NetworkTypeUDP4}, turnScheme: stun.SchemeTypeTURNS, turnProto: stun.ProtoTypeUnknown, turnAllowed: []NetworkType{NetworkTypeTCP4}, expectFactoryMinCalls: 1, expectRelayCandidate: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			netFW := newFirewallNet(tc.allowUDP, tc.allowTCP)
+			proxyDialer := &firewallProxyDialer{allowTCP: tc.allowTCP}
+
+			url := &stun.URI{Scheme: tc.turnScheme, Proto: tc.turnProto, Host: "127.0.0.1", Port: 3478, Username: "user", Password: "pass"}
+			optsGatherOptions := []GatherOption{
+				WithCandidateTypes([]CandidateType{CandidateTypeRelay}),
+				WithNetworkTypes(tc.networkTypes),
+				WithURLs([]*stun.URI{url}),
+			}
+			opts := []AgentOption{
+				WithNet(netFW),
+				WithProxyDialer(proxy.Dialer(proxyDialer)),
+				WithMulticastDNSMode(MulticastDNSModeDisabled),
+				WithIncludeLoopback(),
+			}
+			if len(tc.turnAllowed) > 0 {
+				optsGatherOptions = append(optsGatherOptions, WithTURNTransportProtocols(tc.turnAllowed))
+			}
+
+			agent, err := NewAgent(opts...)
+			require.NoError(t, err)
+
+			defer func() {
+				require.NoError(t, agent.Close())
+			}()
+
+			var factoryCalls atomic.Int32
+			agent.turnClientFactory = func(*turn.ClientConfig) (turnClient, error) {
+				factoryCalls.Add(1)
+
+				return &stubTurnClient{relayConn: newStubPacketConn(&net.UDPAddr{IP: net.IPv4(203, 0, 113, 50), Port: 6000})}, nil
+			}
+
+			candidates := gatherAndCollectCandidates(t, agent, optsGatherOptions...)
+			relayCandidates := 0
+			for _, c := range candidates {
+				if c.Type() == CandidateTypeRelay {
+					relayCandidates++
+					require.True(t, c.NetworkType().IsUDP(), "relay endpoint must be UDP")
+				}
+			}
+
+			require.GreaterOrEqual(t, int(factoryCalls.Load()), tc.expectFactoryMinCalls)
+			if tc.expectRelayCandidate {
+				require.Greater(t, relayCandidates, 0)
+			} else {
+				require.Equal(t, 0, relayCandidates)
+			}
+
+			_, _, _, dialTCP := netFW.counts()
+			if effectiveURLProtoType(*url) == stun.ProtoTypeTCP { // nolint:nestif
+				tcpAllowedByOption := len(tc.turnAllowed) == 0
+				if !tcpAllowedByOption {
+					for _, nt := range tc.turnAllowed {
+						if nt.IsTCP() {
+							tcpAllowedByOption = true
+
+							break
+						}
+					}
+				}
+
+				if tcpAllowedByOption {
+					require.Greater(t, proxyDialer.count()+dialTCP, 0, "expected TURN/TCP dial attempt")
+				} else {
+					require.Equal(t, 0, proxyDialer.count()+dialTCP, "unexpected TURN/TCP dial attempt")
+				}
+			}
+		})
+	}
+}
+
+func TestTransportFilteringSrflxMatrix(t *testing.T) {
+	defer test.CheckRoutines(t)()
+
+	serverListener, err := net.ListenPacket("udp4", localhostIPStr+":0") // nolint: noctx
+	require.NoError(t, err)
+	serverPort := portFromAddr(t, serverListener.LocalAddr())
+	defer func() {
+		_ = serverListener.Close()
+	}()
+
+	server, err := turn.NewServer(turn.ServerConfig{Realm: "pion.ly", AuthHandler: optimisticAuthHandler, PacketConnConfigs: []turn.PacketConnConfig{{PacketConn: serverListener, RelayAddressGenerator: &turn.RelayAddressGeneratorNone{Address: localhostIPStr}}}})
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, server.Close())
+	}()
+
+	type testCase struct {
+		name         string
+		allowUDP     bool
+		networkTypes []NetworkType
+		turnScheme   stun.SchemeType
+		turnProto    stun.ProtoType
+		expectSrflx  bool
+	}
+
+	testCases := []testCase{
+		{name: "udp allowed and udp config with TURN/UDP gathers srflx", allowUDP: true, networkTypes: []NetworkType{NetworkTypeUDP4}, turnScheme: stun.SchemeTypeTURN, turnProto: stun.ProtoTypeUDP, expectSrflx: true},
+		{name: "tcp-only config with TURN/TCP does not gather srflx", allowUDP: false, networkTypes: []NetworkType{NetworkTypeTCP4}, turnScheme: stun.SchemeTypeTURN, turnProto: stun.ProtoTypeTCP, expectSrflx: false},
+		{name: "udp config with TURN/TCP transport is filtered for srflx", allowUDP: true, networkTypes: []NetworkType{NetworkTypeUDP4}, turnScheme: stun.SchemeTypeTURN, turnProto: stun.ProtoTypeTCP, expectSrflx: false},
+		{name: "udp config with TURN URL without transport param defaults to UDP and gathers srflx", allowUDP: true, networkTypes: []NetworkType{NetworkTypeUDP4}, turnScheme: stun.SchemeTypeTURN, turnProto: stun.ProtoTypeUnknown, expectSrflx: true},
+		{name: "udp config with TURNS URL without transport param defaults to TCP and is filtered for srflx", allowUDP: true, networkTypes: []NetworkType{NetworkTypeUDP4}, turnScheme: stun.SchemeTypeTURNS, turnProto: stun.ProtoTypeUnknown, expectSrflx: false},
+		{name: "udp config with explicit TURNS/TCP is filtered for srflx", allowUDP: true, networkTypes: []NetworkType{NetworkTypeUDP4}, turnScheme: stun.SchemeTypeTURNS, turnProto: stun.ProtoTypeTCP, expectSrflx: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			netFW := newFirewallNet(tc.allowUDP, true)
+			url := &stun.URI{Scheme: tc.turnScheme, Proto: tc.turnProto, Host: localhostIPStr, Port: serverPort, Username: "user", Password: "pass"}
+			agentGatherOptions := []GatherOption{WithCandidateTypes([]CandidateType{CandidateTypeServerReflexive}), WithNetworkTypes(tc.networkTypes), WithURLs([]*stun.URI{url})}
+			agent, err := NewAgent(WithNet(netFW), WithMulticastDNSMode(MulticastDNSModeDisabled), WithIncludeLoopback(), WithSTUNGatherTimeout(200*time.Millisecond))
+			require.NoError(t, err)
+
+			defer func() {
+				require.NoError(t, agent.Close())
+			}()
+
+			candidates := gatherAndCollectCandidates(t, agent, agentGatherOptions...)
+			srflxCandidates := 0
+			for _, c := range candidates {
+				if c.Type() == CandidateTypeServerReflexive {
+					srflxCandidates++
+				}
+			}
+
+			if tc.expectSrflx {
+				require.Greater(t, srflxCandidates, 0)
+			} else {
+				require.Equal(t, 0, srflxCandidates)
+			}
+		})
+	}
+}
+
+func TestTransportFilteringHostMatrix(t *testing.T) {
+	defer test.CheckRoutines(t)()
+
+	type testCase struct {
+		name         string
+		networkTypes []NetworkType
+		allowUDP     bool
+		useTCPMux    bool
+		expectHost   bool
+		expectTCP    bool
+	}
+
+	testCases := []testCase{
+		{name: "udp config gathers udp host candidate", networkTypes: []NetworkType{NetworkTypeUDP4}, allowUDP: true, useTCPMux: false, expectHost: true, expectTCP: false},
+		{name: "tcp config gathers tcp host candidate with tcp mux", networkTypes: []NetworkType{NetworkTypeTCP4}, allowUDP: false, useTCPMux: true, expectHost: true, expectTCP: true},
+		{name: "tcp config without tcp mux yields no host candidate", networkTypes: []NetworkType{NetworkTypeTCP4}, allowUDP: false, useTCPMux: false, expectHost: false, expectTCP: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			netFW := newFirewallNet(tc.allowUDP, true)
+			optsGatherOptions := []GatherOption{
+				WithCandidateTypes([]CandidateType{CandidateTypeHost}),
+				WithNetworkTypes(tc.networkTypes),
+			}
+			opts := []AgentOption{
+				WithNet(netFW),
+				WithMulticastDNSMode(MulticastDNSModeDisabled),
+				WithIncludeLoopback(),
+			}
+			if tc.useTCPMux {
+				opts = append(opts, WithTCPMux(&boundTCPMux{localAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 34567}}))
+			}
+
+			agent, err := NewAgent(opts...)
+			require.NoError(t, err)
+			defer func() {
+				require.NoError(t, agent.Close())
+			}()
+
+			candidates := gatherAndCollectCandidates(t, agent, optsGatherOptions...)
+			hostCandidates := 0
+			tcpHosts := 0
+			for _, c := range candidates {
+				if c.Type() != CandidateTypeHost {
+					continue
+				}
+
+				hostCandidates++
+				if c.NetworkType().IsTCP() {
+					tcpHosts++
+				}
+			}
+
+			if tc.expectHost {
+				require.Greater(t, hostCandidates, 0)
+			} else {
+				require.Equal(t, 0, hostCandidates)
+			}
+
+			if tc.expectTCP {
+				require.Greater(t, tcpHosts, 0)
+			}
+		})
+	}
+}
+
+func TestTransportFilteringRelayTCPOnlyFirewallUDPRelayConfigTURNTCP(t *testing.T) {
+	defer test.CheckRoutines(t)()
+
+	netFW := newFirewallNet(false, true)
+	proxyDialer := &firewallProxyDialer{allowTCP: true}
+	agentGatherOptions := []GatherOption{
+		WithCandidateTypes([]CandidateType{CandidateTypeRelay}),
+		WithNetworkTypes([]NetworkType{NetworkTypeUDP4}),
+		WithURLs([]*stun.URI{{Scheme: stun.SchemeTypeTURN, Proto: stun.ProtoTypeTCP, Host: "turn.example.com", Port: 3478, Username: "user", Password: "pass"}}),
+	}
+	agent, err := NewAgent(
+		WithNet(netFW),
+		WithProxyDialer(proxy.Dialer(proxyDialer)),
+		WithMulticastDNSMode(MulticastDNSModeDisabled),
+		WithIncludeLoopback(),
+		WithIPFilter(func(params IPFilterInfo) bool { return params.CandidateType == CandidateTypeRelay }),
+	)
+	require.NoError(t, err)
+
+	defer func() {
+		require.NoError(t, agent.Close())
+	}()
+
+	var factoryCalls atomic.Int32
+	agent.turnClientFactory = func(*turn.ClientConfig) (turnClient, error) {
+		factoryCalls.Add(1)
+
+		return &stubTurnClient{relayConn: newStubPacketConn(&net.UDPAddr{IP: net.IPv4(203, 0, 113, 77), Port: 6100})}, nil
+	}
+
+	candidates := gatherAndCollectCandidates(t, agent, agentGatherOptions...)
+
+	require.GreaterOrEqual(t, proxyDialer.count(), 1)
+	require.GreaterOrEqual(t, int(factoryCalls.Load()), 1)
+
+	relayCandidates := 0
+	for _, c := range candidates {
+		if c.Type() != CandidateTypeRelay {
+			continue
+		}
+		relayCandidates++
+		require.True(t, c.NetworkType().IsUDP())
+	}
+	require.Greater(t, relayCandidates, 0)
+}
+
+func mustGatherConfigForAgent(tb testing.TB, agent *Agent, options ...GatherOption) *gatherConfig {
+	tb.Helper()
+	config := mustGatherConfig(tb, options...)
+	config.localUfrag, config.mDNSMode = agent.localUfrag, agent.mDNSMode
+	_, addrs, err := localInterfaces(agent.net, agent.interfaceFilter, nil, config.networkTypes, agent.includeLoopback)
+	require.NoError(tb, err)
+	config.localAddrs = addrs
+
+	return config
+}
+
+func TestFirstGatherSet0generation(t *testing.T) {
+	agent, err := NewAgent(WithNet(newHostGatherNet(nil)), WithMulticastDNSMode(MulticastDNSModeDisabled))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, agent.Close()) })
+
+	candidate, err := NewCandidateHost(&CandidateHostConfig{
+		Network: "udp", Address: "192.0.2.1", Port: 1234, Component: ComponentRTP,
+	})
+	require.NoError(t, err)
+	require.NoError(t, agent.AddRemoteCandidate(candidate))
+	require.Eventually(t, func() bool {
+		candidates, candidatesErr := agent.GetRemoteCandidates()
+
+		return candidatesErr == nil && len(candidates) == 1
+	}, time.Second, time.Millisecond)
+	require.NoError(t, agent.SetRemoteCredentials("remote-ufrag", "remote-password"))
+
+	const ufrag = "local-ufrag"
+	const pwd = "local-password-with-enough-bits"
+	gatherAndCollectCandidates(t, agent, WithCandidateTypes(nil), WithLocalCredentials(ufrag, pwd))
+
+	localUfrag, localPwd, err := agent.GetLocalUserCredentials()
+	require.NoError(t, err)
+	require.Equal(t, ufrag, localUfrag)
+	require.Equal(t, pwd, localPwd)
+	candidates, err := agent.GetRemoteCandidates()
+	require.NoError(t, err)
+	require.Equal(t, []Candidate{candidate}, candidates)
+	remoteUfrag, remotePwd, err := agent.GetRemoteUserCredentials()
+	require.NoError(t, err)
+	require.Equal(t, "remote-ufrag", remoteUfrag)
+	require.Equal(t, "remote-password", remotePwd)
+
+	gatherAndCollectCandidates(t, agent, WithCandidateTypes(nil), WithLocalCredentials("next-ufrag", pwd))
+
+	candidates, err = agent.GetRemoteCandidates()
+	require.NoError(t, err)
+	require.Empty(t, candidates)
+	remoteUfrag, remotePwd, err = agent.GetRemoteUserCredentials()
+	require.NoError(t, err)
+	require.Empty(t, remoteUfrag)
+	require.Empty(t, remotePwd)
+}
+
+func TestIPFilterCandidateType(t *testing.T) {
+	for _, allowed := range []CandidateType{CandidateTypeHost, CandidateTypeServerReflexive} {
+		t.Run(allowed.String(), func(t *testing.T) {
+			agent, err := NewAgent(
+				WithNet(newHostGatherNet(nil)), WithIncludeLoopback(),
+				WithMulticastDNSMode(MulticastDNSModeDisabled),
+				WithIPFilter(func(params IPFilterInfo) bool { return params.IP.IsLoopback() && params.CandidateType == allowed }),
+				WithAddressRewriteRules(AddressRewriteRule{External: []string{"198.51.100.1"}, AsCandidateType: CandidateTypeServerReflexive, Mode: AddressRewriteReplace}),
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, agent.Close()) })
+			candidates := gatherAndCollectCandidates(t, agent,
+				WithNetworkTypes([]NetworkType{NetworkTypeUDP4}),
+				WithCandidateTypes([]CandidateType{CandidateTypeHost, CandidateTypeServerReflexive}),
+			)
+			require.NotEmpty(t, candidates)
+			for _, candidate := range candidates {
+				require.Equal(t, allowed, candidate.Type())
+			}
+		})
+	}
 }

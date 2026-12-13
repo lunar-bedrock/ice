@@ -5,22 +5,99 @@ package ice
 
 import (
 	"fmt"
+	"maps"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/pion/logging"
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 	"github.com/pion/transport/v5"
 	"golang.org/x/net/proxy"
 )
 
-// AgentOption represents a function that can be used to configure an Agent.
-type AgentOption func(*Agent) error
+const (
+	consentFreshnessTimeout = 30 * time.Second
 
-// NominationValueGenerator is a function that generates nomination values for renomination.
+	// defaultCheckInterval is the interval at which the agent performs candidate checks in the connecting phase.
+	defaultCheckInterval = 200 * time.Millisecond
+
+	// keepaliveInterval used to keep candidates alive.
+	defaultKeepaliveInterval = 2 * time.Second
+
+	// defaultDisconnectedTimeout is the default time till an Agent transitions disconnected.
+	defaultDisconnectedTimeout = 5 * time.Second
+
+	// defaultLiteDisconnectedTimeout uses the RFC 7675 consent-expiry period as a
+	// conservative receive-idle window for lite Agents.
+	defaultLiteDisconnectedTimeout = 10 * time.Second
+
+	// defaultFailedTimeout is the default time till an Agent transitions to failed after disconnected.
+	defaultFailedTimeout = 25 * time.Second
+
+	// defaultHostAcceptanceMinWait is the wait time before nominating a host candidate.
+	defaultHostAcceptanceMinWait = 0
+
+	// defaultSrflxAcceptanceMinWait is the wait time before nominating a srflx candidate.
+	defaultSrflxAcceptanceMinWait = 500 * time.Millisecond
+
+	// defaultPrflxAcceptanceMinWait is the wait time before nominating a prflx candidate.
+	defaultPrflxAcceptanceMinWait = 1000 * time.Millisecond
+
+	// defaultRelayAcceptanceMinWait is the wait time before nominating a relay candidate.
+	defaultRelayAcceptanceMinWait = 2000 * time.Millisecond
+
+	// defaultRelayOnlyAcceptanceMinWait is the wait time before nominating with a relay only candidate.
+	defaultRelayOnlyAcceptanceMinWait = time.Duration(0)
+
+	// defaultSTUNGatherTimeout is the wait time for STUN responses.
+	defaultSTUNGatherTimeout = 5 * time.Second
+
+	// defaultMaxBindingRequests is the maximum number of binding requests before considering a pair failed.
+	defaultMaxBindingRequests = 7
+
+	// TCPPriorityOffset is a number which is subtracted from the default (UDP) candidate type preference
+	// for host, srflx and prfx candidate types.
+	defaultTCPPriorityOffset = 27
+
+	// maxBufferSize is the number of bytes that can be buffered before we start to error.
+	maxBufferSize = 1000 * 1000 // 1MB
+
+	// maxBindingRequestTimeout is the wait time before binding requests can be deleted.
+	maxBindingRequestTimeout = 4000 * time.Millisecond
+)
+
+func defaultCandidateTypes() []CandidateType {
+	return []CandidateType{CandidateTypeHost, CandidateTypeServerReflexive, CandidateTypeRelay}
+}
+
+func defaultRelayAcceptanceMinWaitFor(candidateTypes []CandidateType) time.Duration {
+	if len(candidateTypes) == 1 && candidateTypes[0] == CandidateTypeRelay {
+		return defaultRelayOnlyAcceptanceMinWait
+	}
+
+	return defaultRelayAcceptanceMinWait
+}
+
+// AgentOption configures an Agent during NewAgent.
+type AgentOption interface {
+	applyAgent(*Agent) error
+}
+
+// Option can be used with both NewAgent and Gather.
+type Option interface {
+	AgentOption
+	GatherOption
+}
+
+type agentOnlyOption func(*Agent) error
+
+func (o agentOnlyOption) applyAgent(a *Agent) error { return o(a) }
+
+// NominationValueGenerator generates strictly increasing nomination values for renomination.
 type NominationValueGenerator func() uint32
 
 // DefaultNominationValueGenerator returns a generator that starts at 1 and increments for each call.
@@ -37,7 +114,7 @@ func DefaultNominationValueGenerator() NominationValueGenerator {
 // existing configuration. Each `AddressRewriteRule` can limit the mapping to a specific
 // interface (`Iface`), local address (`Local`), CIDR block (`CIDR`), or subset
 // of network types (`Networks`), allowing fine-grained control over which local
-// addresses are replaced with the supplied external IPs.
+// addresses are replaced with the supplied external IPs or FQDNs.
 // Use `Mode` to control whether a rule replaces the original candidate (default for
 // host) or appends additional candidates (default for other types).
 //
@@ -49,13 +126,9 @@ func DefaultNominationValueGenerator() NominationValueGenerator {
 // iface-only, then global) while still keeping rule order meaningful.
 // Overlapping rules in the same scope are logged as warnings.
 func WithAddressRewriteRules(rules ...AddressRewriteRule) AgentOption {
-	return func(agent *Agent) error {
-		if agent.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(agent *Agent) error {
 		return appendAddressRewriteRules(agent, rules...)
-	}
+	})
 }
 
 func warnOnAddressRewriteConflicts(agent *Agent) {
@@ -116,7 +189,7 @@ func appendAddressRewriteRules(agent *Agent, rules ...AddressRewriteRule) error 
 
 func sanitizeAddressRewriteRule(rule AddressRewriteRule) (AddressRewriteRule, error) {
 	if !validPortMapping(rule.OriginalPort, rule.NewPort) {
-		return AddressRewriteRule{}, ErrInvalidNAT1To1IPMapping
+		return AddressRewriteRule{}, ErrInvalidAddressRewriteMapping
 	}
 
 	cleaned, err := sanitizeExternalIPs(rule.External)
@@ -137,7 +210,7 @@ func sanitizeAddressRewriteRule(rule AddressRewriteRule) (AddressRewriteRule, er
 		normalized.Mode = defaultAddressRewriteMode(normalized.AsCandidateType)
 	case AddressRewriteReplace, AddressRewriteAppend:
 	default:
-		return AddressRewriteRule{}, ErrInvalidNAT1To1IPMapping
+		return AddressRewriteRule{}, ErrInvalidAddressRewriteMapping
 	}
 	if len(rule.Networks) > 0 {
 		normalized.Networks = append([]NetworkType(nil), rule.Networks...)
@@ -172,11 +245,7 @@ func sanitizeExternalIPs(ips []string) ([]string, error) {
 			continue
 		}
 
-		if strings.Contains(trimmed, "/") {
-			return nil, ErrInvalidNAT1To1IPMapping
-		}
-
-		if _, _, err := validateIPString(trimmed); err != nil {
+		if _, _, err := validateIPString(trimmed); err != nil && !validateFQDN(trimmed) {
 			return nil, err
 		}
 
@@ -184,7 +253,7 @@ func sanitizeExternalIPs(ips []string) ([]string, error) {
 		sanitized = append(sanitized, trimmed)
 	}
 	if len(sanitized) == 0 {
-		return nil, ErrInvalidNAT1To1IPMapping
+		return nil, ErrInvalidAddressRewriteMapping
 	}
 
 	return sanitized, nil
@@ -244,7 +313,7 @@ func findAddressRewriteRuleConflicts(rules []AddressRewriteRule) []addressRewrit
 				if _, ok := existing[entry.externalIP]; !ok {
 					conflicts = append(conflicts, addressRewriteConflict{
 						scope:               key,
-						existingExternalIPs: mapKeys(existing),
+						existingExternalIPs: slices.Sorted(maps.Keys(existing)),
 						conflictingExternal: entry.externalIP,
 					})
 				}
@@ -300,16 +369,7 @@ func deriveAddressRewriteLocalScopeKey(local string) string {
 		return ""
 	}
 
-	ip, _, err := validateIPString(local)
-	if err != nil {
-		return "family:unknown"
-	}
-
-	if ip.To4() != nil {
-		return "family:ipv4"
-	}
-
-	return "family:ipv6"
+	return deriveAddressRewriteFamilyScopeKey(local)
 }
 
 func deriveAddressRewriteFamilyScopeKey(ipStr string) string {
@@ -325,233 +385,171 @@ func deriveAddressRewriteFamilyScopeKey(ipStr string) string {
 	return "family:ipv6"
 }
 
-func mapKeys(m map[string]struct{}) []string {
-	if len(m) == 0 {
-		return nil
-	}
-
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	return keys
-}
-
 // WithICELite configures whether the agent operates in lite mode.
 // Lite agents do not perform connectivity checks and only provide host candidates.
 func WithICELite(lite bool) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.lite = lite
 
 		return nil
-	}
-}
-
-// WithUrls sets the STUN/TURN server URLs used by the agent.
-func WithUrls(urls []*stun.URI) AgentOption {
-	return func(a *Agent) error {
-		if len(urls) == 0 {
-			a.urls = nil
-
-			return nil
-		}
-
-		cloned := make([]*stun.URI, len(urls))
-		copy(cloned, urls)
-		a.urls = cloned
-
-		return nil
-	}
+	})
 }
 
 // WithPortRange sets the UDP port range for host candidates.
+// It returns ErrPort if portMax is less than portMin.
 func WithPortRange(portMin, portMax uint16) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
+	return agentOnlyOption(func(a *Agent) error {
+		if portMax < portMin {
+			return ErrPort
 		}
 
 		a.portMin = portMin
 		a.portMax = portMax
 
 		return nil
-	}
+	})
 }
 
 // WithDisconnectedTimeout sets the duration before the agent transitions to disconnected state.
 // A timeout of 0 disables the transition.
 func WithDisconnectedTimeout(timeout time.Duration) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.disconnectedTimeout = timeout
 		a.disconnectedTimeoutExplicit = true
 
 		return nil
-	}
+	})
 }
 
 // WithFailedTimeout sets the duration before the agent transitions to failed state after disconnected.
 // A timeout of 0 disables the transition.
 func WithFailedTimeout(timeout time.Duration) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.failedTimeout = timeout
 
 		return nil
-	}
+	})
 }
 
 // WithKeepaliveInterval sets how often ICE keepalive packets are sent.
-// An interval of 0 disables keepalives.
+// An interval of 0 disables extra keepalives. Full ICE agents still send consent
+// freshness requests at the default interval (2 seconds), regardless of traffic.
 func WithKeepaliveInterval(interval time.Duration) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.keepaliveInterval = interval
 
 		return nil
-	}
+	})
 }
 
 // WithHostAcceptanceMinWait sets the minimum wait before selecting host candidates.
 func WithHostAcceptanceMinWait(wait time.Duration) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.hostAcceptanceMinWait = wait
 
 		return nil
-	}
+	})
 }
 
 // WithSrflxAcceptanceMinWait sets the minimum wait before selecting srflx candidates.
 func WithSrflxAcceptanceMinWait(wait time.Duration) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.srflxAcceptanceMinWait = wait
 
 		return nil
-	}
+	})
 }
 
 // WithPrflxAcceptanceMinWait sets the minimum wait before selecting prflx candidates.
 func WithPrflxAcceptanceMinWait(wait time.Duration) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.prflxAcceptanceMinWait = wait
 
 		return nil
-	}
+	})
 }
 
 // WithRelayAcceptanceMinWait sets the minimum wait before selecting relay candidates.
 func WithRelayAcceptanceMinWait(wait time.Duration) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.relayAcceptanceMinWait = wait
+		a.relayAcceptanceMinWaitExplicit = true
 
 		return nil
-	}
+	})
 }
 
 // WithSTUNGatherTimeout sets the STUN gather timeout.
 func WithSTUNGatherTimeout(timeout time.Duration) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.stunGatherTimeout = timeout
 
 		return nil
-	}
+	})
 }
 
-// WithIPFilter sets a filter for IP addresses used during candidate gathering.
-func WithIPFilter(filter func(net.IP) bool) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
+// IPFilterInfo describes a local IP considered for candidate gathering.
+// IP is the local bind address (not the public address returned by STUN or TURN).
+type IPFilterInfo struct {
+	IP net.IP
+	// CandidateType identifies how IP will be used: CandidateTypeHost for a host
+	// candidate, CandidateTypeServerReflexive for a STUN client bind address, or
+	// CandidateTypeRelay for a TURN client bind address.
+	CandidateType CandidateType
+}
 
+// WithIPFilter sets a filter for local IP addresses used during candidate gathering.
+// Returning false prevents use of the IP for the specified candidate type.
+// The same IP can be allowed for STUN/TURN client binding while being excluded
+// from host candidates by checking IPFilterInfo.CandidateType. For example,
+// this excludes private IPs from host candidates while allowing all local IPs for
+// STUN/TURN client binding:
+//
+//	WithIPFilter(func(info IPFilterInfo) bool {
+//		if info.CandidateType == CandidateTypeHost {
+//			return !info.IP.IsPrivate()
+//		}
+//		return true
+//	})
+func WithIPFilter(filter func(IPFilterInfo) bool) AgentOption {
+	return agentOnlyOption(func(a *Agent) error {
 		a.ipFilter = filter
 
 		return nil
-	}
+	})
 }
 
 // WithRemoteIPFilter sets a filter for remote candidate IP addresses.
 // Candidates for which this function returns false are ignored.
 func WithRemoteIPFilter(filter func(net.IP) bool) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.remoteIPFilter = filter
 
 		return nil
-	}
+	})
 }
 
 // WithNet sets the underlying network implementation for the agent.
 func WithNet(net transport.Net) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.net = net
 
 		return nil
-	}
+	})
 }
 
 // WithMulticastDNSMode configures mDNS behavior for the agent.
 func WithMulticastDNSMode(mode MulticastDNSMode) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.mDNSMode = mode
 
 		return nil
-	}
+	})
 }
 
 // WithMulticastDNSHostName sets the mDNS host name used by the agent.
 func WithMulticastDNSHostName(hostName string) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		if !strings.HasSuffix(hostName, ".local") || len(strings.Split(hostName, ".")) != 2 {
 			return ErrInvalidMulticastDNSHostName
 		}
@@ -559,104 +557,61 @@ func WithMulticastDNSHostName(hostName string) AgentOption {
 		a.mDNSName = hostName
 
 		return nil
-	}
-}
-
-// WithLocalCredentials sets the local ICE username fragment and password used during Restart.
-// If empty strings are provided, the agent will generate values during Restart.
-func WithLocalCredentials(ufrag, pwd string) AgentOption {
-	return func(a *Agent) error { //nolint:varnamelen
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
-		if err := validateLocalCredentials(ufrag, pwd); err != nil {
-			return err
-		}
-
-		a.localUfrag = ufrag
-		a.localPwd = pwd
-
-		return nil
-	}
+	})
 }
 
 // WithTCPMux sets the TCP mux for ICE TCP multiplexing.
 func WithTCPMux(tcpMux TCPMux) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.tcpMux = tcpMux
 
 		return nil
-	}
+	})
 }
 
 // WithUDPMux sets the UDP mux used for multiplexing host candidates.
 func WithUDPMux(udpMux UDPMux) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.udpMux = udpMux
 
 		return nil
-	}
+	})
 }
 
 // WithUDPMuxSrflx sets the UDP mux for server reflexive candidates.
 func WithUDPMuxSrflx(udpMuxSrflx UniversalUDPMux) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.udpMuxSrflx = udpMuxSrflx
 
 		return nil
-	}
+	})
 }
 
 // WithProxyDialer sets the proxy dialer used for TURN over TCP/TLS/DTLS connections.
 func WithProxyDialer(dialer proxy.Dialer) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.proxyDialer = dialer
 
 		return nil
-	}
+	})
 }
 
 // WithMaxBindingRequests sets the maximum number of binding requests before considering a pair failed.
 func WithMaxBindingRequests(limit uint16) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.maxBindingRequests = limit
 
 		return nil
-	}
+	})
 }
 
 // WithCheckInterval sets how often the agent runs connectivity checks while connecting.
 func WithCheckInterval(interval time.Duration) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.checkInterval = interval
 
 		return nil
-	}
+	})
 }
 
 // WithRenomination enables ICE renomination as described in draft-thatcher-ice-renomination-01.
@@ -664,18 +619,15 @@ func WithCheckInterval(interval time.Duration) AgentOption {
 // and the controlled agent follows "last nomination wins" rule.
 //
 // The generator parameter specifies how nomination values are generated.
+// Each value must be greater than every value previously returned for the agent.
 // Use DefaultNominationValueGenerator() for a simple incrementing counter,
 // or provide a custom generator for more complex scenarios.
 //
 // Example:
 //
-//	agent, err := NewAgentWithOptions(config, WithRenomination(DefaultNominationValueGenerator()))
+//	agent, err := NewAgent(WithRenomination(DefaultNominationValueGenerator()))
 func WithRenomination(generator NominationValueGenerator) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		if generator == nil {
 			return ErrInvalidNominationValueGenerator
 		}
@@ -683,7 +635,7 @@ func WithRenomination(generator NominationValueGenerator) AgentOption {
 		a.nominationValueGenerator = generator
 
 		return nil
-	}
+	})
 }
 
 // WithNominationAttribute sets the STUN attribute type to use for ICE renomination.
@@ -694,11 +646,7 @@ func WithRenomination(generator NominationValueGenerator) AgentOption {
 // Currently, validation ensures the attribute is not 0x0000 (reserved).
 // Additional validation may be added in the future.
 func WithNominationAttribute(attrType uint16) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		// Basic validation: ensure it's not the reserved 0x0000
 		if attrType == 0x0000 {
 			return ErrInvalidNominationAttribute
@@ -707,7 +655,7 @@ func WithNominationAttribute(attrType uint16) AgentOption {
 		a.nominationAttribute = stun.AttrType(attrType)
 
 		return nil
-	}
+	})
 }
 
 // WithIncludeLoopback includes loopback addresses in the candidate list.
@@ -715,17 +663,13 @@ func WithNominationAttribute(attrType uint16) AgentOption {
 //
 // Example:
 //
-//	agent, err := NewAgentWithOptions(WithIncludeLoopback())
+//	agent, err := NewAgent(WithIncludeLoopback())
 func WithIncludeLoopback() AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.includeLoopback = true
 
 		return nil
-	}
+	})
 }
 
 // WithTCPPriorityOffset sets a number which is subtracted from the default (UDP) candidate type preference
@@ -735,17 +679,13 @@ func WithIncludeLoopback() AgentOption {
 //
 // Example:
 //
-//	agent, err := NewAgentWithOptions(WithTCPPriorityOffset(50))
+//	agent, err := NewAgent(WithTCPPriorityOffset(50))
 func WithTCPPriorityOffset(offset uint16) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.tcpPriorityOffset = offset
 
 		return nil
-	}
+	})
 }
 
 // WithDisableActiveTCP disables Active TCP candidates.
@@ -754,17 +694,13 @@ func WithTCPPriorityOffset(offset uint16) AgentOption {
 //
 // Example:
 //
-//	agent, err := NewAgentWithOptions(WithDisableActiveTCP())
+//	agent, err := NewAgent(WithDisableActiveTCP())
 func WithDisableActiveTCP() AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.disableActiveTCP = true
 
 		return nil
-	}
+	})
 }
 
 // WithBindingRequestHandler sets a handler to allow applications to perform logic on incoming STUN Binding Requests.
@@ -779,19 +715,15 @@ func WithDisableActiveTCP() AgentOption {
 //		log.Printf("Binding request from %s to %s", remote.Address(), local.Address())
 //		return true // Accept the request
 //	}
-//	agent, err := NewAgentWithOptions(WithBindingRequestHandler(handler))
+//	agent, err := NewAgent(WithBindingRequestHandler(handler))
 func WithBindingRequestHandler(
 	handler func(m *stun.Message, local, remote Candidate, pair *CandidatePair) bool,
 ) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.userBindingRequestHandler = handler
 
 		return nil
-	}
+	})
 }
 
 // WithEnableUseCandidateCheckPriority enables checking for equal or higher priority when
@@ -802,156 +734,13 @@ func WithBindingRequestHandler(
 //
 // Example:
 //
-//	agent, err := NewAgentWithOptions(WithEnableUseCandidateCheckPriority())
+//	agent, err := NewAgent(WithEnableUseCandidateCheckPriority())
 func WithEnableUseCandidateCheckPriority() AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.enableUseCandidateCheckPriority = true
 
 		return nil
-	}
-}
-
-// WithContinualGatheringPolicy sets the continual gathering policy for the agent.
-// When set to GatherContinually, the agent will continuously monitor network interfaces
-// and gather new candidates as they become available.
-// When set to GatherOnce (default), gathering completes after the initial phase.
-//
-// Example:
-//
-//	agent, err := NewAgentWithOptions(WithContinualGatheringPolicy(GatherContinually))
-func WithContinualGatheringPolicy(policy ContinualGatheringPolicy) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
-		a.continualGatheringPolicy = policy
-
-		return nil
-	}
-}
-
-// WithNetworkMonitorInterval sets the interval at which the agent checks for network interface changes
-// when using GatherContinually policy. This option only has effect when used with
-// WithContinualGatheringPolicy(GatherContinually).
-// Default is 2 seconds if not specified.
-//
-// Example:
-//
-//	agent, err := NewAgentWithOptions(
-//		WithContinualGatheringPolicy(GatherContinually),
-//		WithNetworkMonitorInterval(5 * time.Second),
-//	)
-func WithNetworkMonitorInterval(interval time.Duration) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
-		if interval <= 0 {
-			return ErrInvalidNetworkMonitorInterval
-		}
-		a.networkMonitorInterval = interval
-
-		return nil
-	}
-}
-
-// WithNetworkTypes sets the enabled candidate network types for candidate gathering.
-// This controls the network types exposed in ICE candidates and used for pairing.
-// Use WithTURNTransportProtocols to control the local TURN client-to-server transport.
-// By default, all network types are enabled.
-//
-// Example:
-//
-//	agent, err := NewAgentWithOptions(
-//		WithNetworkTypes([]NetworkType{NetworkTypeUDP4, NetworkTypeUDP6}),
-//	)
-func WithNetworkTypes(networkTypes []NetworkType) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
-		normalized, err := sanitizeTransportNetworkTypes(networkTypes)
-		if err != nil {
-			return err
-		}
-
-		a.networkTypes = normalized
-
-		return nil
-	}
-}
-
-// WithTURNTransportProtocols restricts protocols used by this agent when
-// connecting to TURN servers (TURN client <-> TURN server transport).
-//
-// This is independent from WithNetworkTypes, which controls ICE candidate
-// network types announced to the peer. Supported values are
-// NetworkTypeUDP4/UDP6 and NetworkTypeTCP4/TCP6.
-func WithTURNTransportProtocols(protocols []NetworkType) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
-		normalized, err := sanitizeTransportNetworkTypes(protocols)
-		if err != nil {
-			return err
-		}
-
-		a.turnTransportProtocols = normalized
-
-		return nil
-	}
-}
-
-func sanitizeTransportNetworkTypes(types []NetworkType) ([]NetworkType, error) {
-	if len(types) == 0 {
-		return nil, nil
-	}
-
-	seen := map[NetworkType]struct{}{}
-	out := make([]NetworkType, 0, len(types))
-	for _, networkType := range types {
-		if !networkType.IsUDP() && !networkType.IsTCP() {
-			return nil, ErrProtoType
-		}
-
-		if _, ok := seen[networkType]; ok {
-			continue
-		}
-
-		seen[networkType] = struct{}{}
-		out = append(out, networkType)
-	}
-
-	return out, nil
-}
-
-// WithCandidateTypes sets the enabled candidate types for gathering.
-// By default, host, server reflexive, and relay candidates are enabled.
-//
-// Example:
-//
-//	agent, err := NewAgentWithOptions(
-//		WithCandidateTypes([]CandidateType{CandidateTypeHost, CandidateTypeServerReflexive}),
-//	)
-func WithCandidateTypes(candidateTypes []CandidateType) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
-		a.candidateTypes = candidateTypes
-
-		return nil
-	}
+	})
 }
 
 // WithAutomaticRenomination enables automatic renomination of candidate pairs
@@ -967,23 +756,19 @@ func WithCandidateTypes(candidateTypes []CandidateType) AgentOption {
 //
 // Example:
 //
-//	agent, err := NewAgentWithOptions(
+//	agent, err := NewAgent(
 //		WithRenomination(DefaultNominationValueGenerator()),
 //		WithAutomaticRenomination(3*time.Second),
 //	)
 func WithAutomaticRenomination(interval time.Duration) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.automaticRenomination = true
 		if interval > 0 {
 			a.renominationInterval = interval
 		}
 		// Note: renomination must be enabled separately via WithRenomination
 		return nil
-	}
+	})
 }
 
 // WithInterfaceFilter sets a filter function to whitelist or blacklist network interfaces
@@ -995,21 +780,17 @@ func WithAutomaticRenomination(interval time.Duration) AgentOption {
 // Example:
 //
 //	// Only use interfaces starting with "eth"
-//	agent, err := NewAgentWithOptions(
+//	agent, err := NewAgent(
 //		WithInterfaceFilter(func(interfaceName string) bool {
 //			return len(interfaceName) >= 3 && interfaceName[:3] == "eth"
 //		}),
 //	)
 func WithInterfaceFilter(filter func(string) bool) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		a.interfaceFilter = filter
 
 		return nil
-	}
+	})
 }
 
 // WithLoggerFactory sets the logger factory for the agent.
@@ -1020,17 +801,23 @@ func WithInterfaceFilter(filter func(string) bool) AgentOption {
 //
 //	loggerFactory := logging.NewDefaultLoggerFactory()
 //	loggerFactory.DefaultLogLevel = logging.LogLevelDebug
-//	agent, err := NewAgentWithOptions(WithLoggerFactory(loggerFactory))
+//	agent, err := NewAgent(WithLoggerFactory(loggerFactory))
 func WithLoggerFactory(loggerFactory logging.LoggerFactory) AgentOption {
-	return func(a *Agent) error {
-		if a.constructed {
-			return ErrAgentOptionNotUpdatable
-		}
-
+	return agentOnlyOption(func(a *Agent) error {
 		// Logger factory will be passed down to objects created by the agent
 		a.loggerFactory = loggerFactory
 		a.log = loggerFactory.NewLogger("ice")
 
 		return nil
-	}
+	})
+}
+
+// WithInsecureSkipVerify controls whether TURN TLS and DTLS connections skip certificate verification.
+// By default, certificates are verified.
+func WithInsecureSkipVerify(insecureSkipVerify bool) AgentOption {
+	return agentOnlyOption(func(a *Agent) error {
+		a.insecureSkipVerify = insecureSkipVerify
+
+		return nil
+	})
 }

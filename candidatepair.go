@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 )
 
 func newCandidatePair(local, remote Candidate, controlling bool) *CandidatePair {
@@ -37,8 +37,8 @@ type CandidatePair struct {
 	currentRoundTripTime int64 // in ns
 	totalRoundTripTime   int64 // in ns
 
-	packetsSent          uint32
-	packetsReceived      uint32
+	packetsSent          uint64
+	packetsReceived      uint64
 	bytesSent            uint64
 	bytesReceived        uint64
 	lastPacketSentAt     atomic.Int64 // monotonic nanos since timeRef, see getMonoNanos
@@ -55,6 +55,18 @@ type CandidatePair struct {
 	lastResponseReceivedAt  atomic.Value // time.Time
 	firstRequestReceivedAt  atomic.Value // time.Time
 	lastRequestReceivedAt   atomic.Value // time.Time
+
+	// Keep consent state after the stats to preserve 64-bit atomic alignment on 386.
+	consentRevoked   bool
+	consentStartedAt time.Time
+}
+
+func (p *CandidatePair) lastConsentAt() time.Time {
+	if lastResponse := p.LastResponseReceivedAt(); !lastResponse.IsZero() {
+		return lastResponse
+	}
+
+	return p.consentStartedAt
 }
 
 func (p *CandidatePair) String() string {
@@ -184,13 +196,13 @@ func (p *CandidatePair) ResponsesSent() uint64 {
 }
 
 // PacketsSent returns total application (non-STUN) packets sent on this pair.
-func (p *CandidatePair) PacketsSent() uint32 {
-	return atomic.LoadUint32(&p.packetsSent)
+func (p *CandidatePair) PacketsSent() uint64 {
+	return atomic.LoadUint64(&p.packetsSent)
 }
 
 // PacketsReceived returns total application (non-STUN) packets received on this pair.
-func (p *CandidatePair) PacketsReceived() uint32 {
-	return atomic.LoadUint32(&p.packetsReceived)
+func (p *CandidatePair) PacketsReceived() uint64 {
+	return atomic.LoadUint64(&p.packetsReceived)
 }
 
 // BytesSent returns total application bytes sent on this pair.
@@ -227,7 +239,7 @@ func (p *CandidatePair) UpdatePacketSent(n int) {
 		return
 	}
 
-	atomic.AddUint32(&p.packetsSent, 1)
+	atomic.AddUint64(&p.packetsSent, 1)
 	atomic.AddUint64(&p.bytesSent, uint64(n)) // #nosec G115 -- n > 0 validated above
 	p.lastPacketSentAt.Store(getMonoNanos(time.Now()))
 }
@@ -238,7 +250,7 @@ func (p *CandidatePair) UpdatePacketReceived(n int) {
 		return
 	}
 
-	atomic.AddUint32(&p.packetsReceived, 1)
+	atomic.AddUint64(&p.packetsReceived, 1)
 	atomic.AddUint64(&p.bytesReceived, uint64(n)) // #nosec G115 -- n > 0 validated above
 	p.lastPacketReceivedAt.Store(getMonoNanos(time.Now()))
 }
@@ -259,12 +271,6 @@ func (p *CandidatePair) LastRequestSentAt() time.Time {
 	}
 
 	return time.Time{}
-}
-
-// Deprecated: use FirstResponseReceivedAt
-// FirstReponseReceivedAt returns the timestamp of the first connectivity response received.
-func (p *CandidatePair) FirstReponseReceivedAt() time.Time {
-	return p.FirstResponseReceivedAt()
 }
 
 // FirstResponseReceivedAt returns the timestamp of the first connectivity response received.

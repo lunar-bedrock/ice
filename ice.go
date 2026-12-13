@@ -80,25 +80,6 @@ func (t GatheringState) String() string {
 	case GatheringStateComplete:
 		return "complete"
 	default:
-		return ErrUnknownType.Error()
-	}
-}
-
-// ContinualGatheringPolicy defines the behavior for gathering ICE candidates.
-type ContinualGatheringPolicy int
-
-const (
-	GatherOnce ContinualGatheringPolicy = iota
-	GatherContinually
-)
-
-func (c ContinualGatheringPolicy) String() string {
-	switch c {
-	case GatherOnce:
-		return "gather_once"
-	case GatherContinually:
-		return "gather_continually"
-	default:
 		return unknownStr
 	}
 }

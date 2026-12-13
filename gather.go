@@ -6,6 +6,7 @@ package ice
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -15,14 +16,190 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pion/dtls/v3"
-	"github.com/pion/ice/v4/internal/fakenet"
-	stunx "github.com/pion/ice/v4/internal/stun"
+	"github.com/pion/dtls/v4"
+	"github.com/pion/ice/v5/internal/fakenet"
+	stunx "github.com/pion/ice/v5/internal/stun"
 	"github.com/pion/logging"
-	"github.com/pion/stun/v4"
-	"github.com/pion/transport/v5/stdnet"
-	"github.com/pion/turn/v5"
+	"github.com/pion/stun/v5"
+	"github.com/pion/turn/v6"
 )
+
+// GatherOption configures a gathering pass.
+type GatherOption interface {
+	applyGather(*gatherConfig) error
+}
+
+type gatherOnlyOption func(*gatherConfig) error
+
+func (o gatherOnlyOption) applyGather(config *gatherConfig) error { return o(config) }
+
+type gatherConfig struct {
+	localAddrs             []ifaceAddr
+	mDNSMode               MulticastDNSMode
+	urls                   []*stun.URI
+	candidateTypes         []CandidateType
+	networkTypes           []NetworkType
+	turnTransportProtocols []NetworkType
+	localUfrag             string
+	localPwd               string
+	localCredentialsSet    bool
+}
+
+func newGatherConfig(opts ...GatherOption) (*gatherConfig, error) {
+	config := &gatherConfig{candidateTypes: defaultCandidateTypes()}
+	for _, opt := range opts {
+		if opt != nil {
+			if err := opt.applyGather(config); err != nil {
+				return nil, err
+			}
+		}
+	}
+	config.networkTypes = configuredNetworkTypes(config.networkTypes)
+
+	return config, nil
+}
+
+func (config *gatherConfig) resolveLocalCredentials(ufrag, pwd string) error {
+	if !config.localCredentialsSet {
+		config.localUfrag, config.localPwd = ufrag, pwd
+	}
+	var err error
+	if config.localUfrag == "" {
+		config.localUfrag, err = GenerateUFrag()
+		if err != nil {
+			return err
+		}
+	}
+	if config.localPwd == "" {
+		config.localPwd, err = GeneratePwd()
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// WithURLs sets the STUN/TURN server URLs used for this gathering pass.
+func WithURLs(urls []*stun.URI) GatherOption {
+	return gatherOnlyOption(func(config *gatherConfig) error {
+		if len(urls) == 0 {
+			config.urls = nil
+
+			return nil
+		}
+
+		cloned := make([]*stun.URI, len(urls))
+		for i, url := range urls {
+			if url == nil {
+				return ErrInvalidURL
+			}
+			value := *url
+			cloned[i] = &value
+		}
+		config.urls = cloned
+
+		return nil
+	})
+}
+
+// WithLocalCredentials sets the local ICE username fragment and password for gathering.
+// Gather calls without this option reuse the existing credentials.
+// Changing either credential on a subsequent Gather starts a new ICE generation
+// and restarts ICE. Each empty string generates a fresh value.
+func WithLocalCredentials(ufrag, pwd string) GatherOption {
+	return gatherOnlyOption(func(config *gatherConfig) error {
+		if err := validateLocalCredentials(ufrag, pwd); err != nil {
+			return err
+		}
+		config.localUfrag = ufrag
+		config.localPwd = pwd
+		config.localCredentialsSet = true
+
+		return nil
+	})
+}
+
+// WithNetworkTypes sets the enabled candidate network types for candidate gathering.
+// This controls the network types exposed in ICE candidates and used for pairing.
+// Use WithTURNTransportProtocols to control the local TURN client-to-server transport.
+// By default, all network types are enabled.
+//
+// Example:
+//
+//	err := agent.Gather(
+//		WithNetworkTypes([]NetworkType{NetworkTypeUDP4, NetworkTypeUDP6}),
+//	)
+func WithNetworkTypes(networkTypes []NetworkType) GatherOption {
+	return gatherOnlyOption(func(config *gatherConfig) error {
+		normalized, err := sanitizeTransportNetworkTypes(networkTypes)
+		if err != nil {
+			return err
+		}
+
+		config.networkTypes = normalized
+
+		return nil
+	})
+}
+
+// WithTURNTransportProtocols restricts protocols used for this gathering pass when
+// connecting to TURN servers (TURN client <-> TURN server transport).
+//
+// This is independent from WithNetworkTypes, which controls ICE candidate
+// network types announced to the peer. Supported values are
+// NetworkTypeUDP4/UDP6 and NetworkTypeTCP4/TCP6.
+func WithTURNTransportProtocols(protocols []NetworkType) GatherOption {
+	return gatherOnlyOption(func(config *gatherConfig) error {
+		normalized, err := sanitizeTransportNetworkTypes(protocols)
+		if err != nil {
+			return err
+		}
+
+		config.turnTransportProtocols = normalized
+
+		return nil
+	})
+}
+
+// WithCandidateTypes sets the enabled candidate types for gathering.
+// By default, host, server reflexive, and relay candidates are enabled.
+//
+// Example:
+//
+//	err := agent.Gather(
+//		WithCandidateTypes([]CandidateType{CandidateTypeHost, CandidateTypeServerReflexive}),
+//	)
+func WithCandidateTypes(candidateTypes []CandidateType) GatherOption {
+	return gatherOnlyOption(func(config *gatherConfig) error {
+		config.candidateTypes = append([]CandidateType(nil), candidateTypes...)
+
+		return nil
+	})
+}
+
+func sanitizeTransportNetworkTypes(types []NetworkType) ([]NetworkType, error) {
+	if len(types) == 0 {
+		return nil, nil
+	}
+
+	seen := map[NetworkType]struct{}{}
+	out := make([]NetworkType, 0, len(types))
+	for _, networkType := range types {
+		if !networkType.IsUDP() && !networkType.IsTCP() {
+			return nil, ErrProtoType
+		}
+
+		if _, ok := seen[networkType]; ok {
+			continue
+		}
+
+		seen[networkType] = struct{}{}
+		out = append(out, networkType)
+	}
+
+	return out, nil
+}
 
 type turnClient interface {
 	Listen() error
@@ -128,83 +305,138 @@ func closeConnAndLog(c io.Closer, log logging.LeveledLogger, msg string, args ..
 	}
 }
 
-// GatherCandidates initiates the trickle based gathering process.
-func (a *Agent) GatherCandidates() error {
+// Gather asynchronously gathers candidates, restarting ICE only when the local credentials change.
+// Call OnCandidate before Gather. Local credentials are available when Gather returns.
+// Calling Gather again cancels the previous gather. If the
+// credentials are unchanged, existing candidates and connectivity are preserved.
+// The first pass sets local credentials, Later credential changes clear candidates and
+// remote credentials and restart connectivity checks.
+// Each pass signals completion with a nil candidate. Call Gather again to gather more candidates.
+//
+//nolint:cyclop
+func (a *Agent) Gather(opts ...GatherOption) error {
+	config, err := newGatherConfig(opts...)
+	if err != nil {
+		return err
+	}
 	var gatherErr error
-
-	if runErr := a.loop.Run(a.loop, func(ctx context.Context) {
-		if a.gatheringState != GatheringStateNew {
-			gatherErr = ErrMultipleGatherAttempted
-
+	if err = a.loop.Run(a.loop, func(ctx context.Context) {
+		if gatherErr = a.validateGatherConfig(config); gatherErr != nil {
 			return
-		} else if a.onCandidateHdlr.Load() == nil {
+		}
+		if a.onCandidateHdlr.Load() == nil {
 			gatherErr = ErrNoOnCandidateHandler
 
 			return
 		}
+		if gatherErr = config.resolveLocalCredentials(a.localUfrag, a.localPwd); gatherErr != nil {
+			return
+		}
 
-		a.gatherCandidateCancel() // Cancel previous gathering routine
+		interfaces, localAddrs, interfaceErr := localInterfaces(a.net, a.interfaceFilter, nil, config.networkTypes, a.includeLoopback)
+		if interfaceErr != nil {
+			gatherErr = fmt.Errorf("error getting local interfaces: %w", interfaceErr)
+
+			return
+		}
+
+		config.localAddrs = localAddrs
+
+		a.gatherCandidateCancel()
+		if a.gatheringState == GatheringStateNew {
+			a.localUfrag, a.localPwd = config.localUfrag, config.localPwd
+		} else if a.localUfrag != config.localUfrag || a.localPwd != config.localPwd {
+			a.startGatherGeneration(config)
+		}
+		hostAddrs := a.filteredLocalAddrs(localAddrs, CandidateTypeHost)
+		hostInterfaces := interfaces[:0]
+		for _, iface := range interfaces {
+			if slices.ContainsFunc(hostAddrs, func(addr ifaceAddr) bool { return addr.iface == iface.Name }) {
+				hostInterfaces = append(hostInterfaces, iface)
+			}
+		}
+		config.mDNSMode = a.updateMulticastDNS(config.networkTypes, hostInterfaces, hostAddrs)
+
+		a.networkTypes = config.networkTypes
+		if !a.relayAcceptanceMinWaitExplicit {
+			a.relayAcceptanceMinWait = defaultRelayAcceptanceMinWaitFor(config.candidateTypes)
+		}
+
 		ctx, cancel := context.WithCancel(ctx)
 		a.gatherCandidateCancel = cancel
 		done := make(chan struct{})
+		previousDone := a.gatherCandidateDone
 		a.gatherCandidateDone = done
 		generation := a.gatherGeneration
-		localUfrag := a.localUfrag
 		a.gatheringState = GatheringStateGathering
-
-		go a.gatherCandidates(ctx, done, generation, localUfrag)
-	}); runErr != nil {
-		return runErr
+		go func() {
+			// Join previous workers before reusing muxes.
+			if previousDone != nil {
+				<-previousDone
+			}
+			a.gatherCandidates(ctx, done, generation, config)
+		}()
+	}); err != nil {
+		return err
 	}
 
 	return gatherErr
 }
 
-func (a *Agent) gatherCandidates(
-	ctx context.Context,
-	done chan struct{},
-	generation uint64,
-	localUfrag string,
-) { //nolint:cyclop
+// startGatherGeneration runs on the agent loop when the local credentials change.
+func (a *Agent) startGatherGeneration(config *gatherConfig) {
+	if a.gatheringState != GatheringStateNew {
+		a.gatherGeneration++
+	}
+	a.removeUfragFromMux()
+	a.localUfrag, a.localPwd = config.localUfrag, config.localPwd
+	a.remoteUfrag, a.remotePwd = "", ""
+	a.remoteCandidateGeneration.Add(1)
+	a.checklist = nil
+	a.pairsByID = make(map[uint64]*CandidatePair)
+	a.pendingBindingRequests = nil
+	a.setSelectedPair(nil)
+	a.deleteAllCandidates()
+	a.setSelector()
+	if a.connectionState != ConnectionStateNew {
+		a.updateConnectionState(ConnectionStateChecking)
+	}
+}
+
+func (a *Agent) validateGatherConfig(config *gatherConfig) error { //nolint:cyclop
+	if a.lite && (len(config.candidateTypes) != 1 || config.candidateTypes[0] != CandidateTypeHost) {
+		return ErrLiteUsingNonHostCandidates
+	}
+	if len(config.urls) > 0 && !slices.Contains(config.candidateTypes, CandidateTypeServerReflexive) && !slices.Contains(config.candidateTypes, CandidateTypeRelay) {
+		return ErrUselessURLsProvided
+	}
+	if a.addressRewriteMapper != nil {
+		if a.addressRewriteMapper.hasCandidateType(CandidateTypeHost) && !slices.Contains(config.candidateTypes, CandidateTypeHost) {
+			return ErrIneffectiveAddressRewriteHost
+		}
+		if a.addressRewriteMapper.hasCandidateType(CandidateTypeServerReflexive) && !slices.Contains(config.candidateTypes, CandidateTypeServerReflexive) {
+			return ErrIneffectiveAddressRewriteSrflx
+		}
+	}
+
+	return nil
+}
+
+func (a *Agent) gatherCandidates(ctx context.Context, done chan struct{}, generation uint64, config *gatherConfig) {
 	defer close(done)
 	if ctx.Err() != nil {
 		return
 	}
 
-	a.gatherCandidatesInternal(ctx, generation, localUfrag)
+	a.gatherCandidatesInternal(ctx, config, generation)
 
-	switch a.continualGatheringPolicy {
-	case GatherOnce:
-		if err := a.completeGathering(generation); err != nil { //nolint:contextcheck
-			a.log.Warnf("Failed to set gatheringState to GatheringStateComplete: %v", err)
-		}
-	case GatherContinually:
-		// Initialize known interfaces before starting monitoring
-		_, addrs, err := localInterfaces(
-			a.net,
-			a.interfaceFilter,
-			a.ipFilter,
-			a.networkTypes,
-			a.includeLoopback,
-		)
-		if err != nil {
-			a.log.Warnf("Failed to get initial interfaces for monitoring: %v", err)
-		} else {
-			for _, info := range addrs {
-				a.lastKnownInterfaces[info.addr.String()] = info.addr
-			}
-			a.log.Infof("Initialized network monitoring with %d IP addresses", len(addrs))
-		}
-		go a.startNetworkMonitoring(ctx, generation, localUfrag)
+	if err := a.completeGathering(ctx, generation); err != nil && ctx.Err() == nil {
+		a.log.Warnf("Failed to set gatheringState to GatheringStateComplete: %v", err)
 	}
 }
 
 func (a *Agent) shouldRewriteCandidateType(candidateType CandidateType) bool {
 	return a.addressRewriteMapper != nil && a.addressRewriteMapper.hasCandidateType(candidateType)
-}
-
-func (a *Agent) shouldRewriteHostCandidates() bool {
-	return a.mDNSMode != MulticastDNSModeQueryAndGather && a.shouldRewriteCandidateType(CandidateTypeHost)
 }
 
 func (a *Agent) rewriteCandidatePort(candidate *candidateBase, localIP, iface string) {
@@ -218,95 +450,62 @@ func (a *Agent) rewriteCandidatePort(candidate *candidateBase, localIP, iface st
 	}
 }
 
-func (a *Agent) applyHostAddressRewrite(addr netip.Addr, mappedAddrs []netip.Addr, iface string) ([]netip.Addr, bool) {
-	mappedIPs, matched, mode, innerErr := a.addressRewriteMapper.findExternalIPs(
-		CandidateTypeHost,
-		addr.String(),
-		iface,
-	)
-	if innerErr != nil {
-		a.log.Warnf("Address rewrite mapping is enabled but no external IP is found for %s", addr.String())
-
-		return mappedAddrs, true
-	}
-	if !matched {
-		return mappedAddrs, true
+func (a *Agent) rewriteCandidateAddresses(
+	candidateType CandidateType,
+	address, localIP, iface string,
+) ([]string, bool) {
+	original := []string{address}
+	if !a.shouldRewriteCandidateType(candidateType) ||
+		(candidateType == CandidateTypeHost && a.mDNSMode == MulticastDNSModeQueryAndGather) {
+		return original, true
 	}
 
-	if mode == AddressRewriteReplace {
-		mappedAddrs = mappedAddrs[:0]
-	}
-	mappedAddrs = appendHostMappedAddrs(mappedAddrs, mappedIPs, addr, a.log)
-	if len(mappedAddrs) == 0 && mode == AddressRewriteReplace {
-		a.log.Warnf("Address rewrite mapping is enabled but produced no usable external IP for %s", addr.String())
-
-		return mappedAddrs, false
-	}
-
-	return mappedAddrs, true
-}
-
-func appendHostMappedAddrs(
-	mappedAddrs []netip.Addr,
-	mappedIPs []net.IP,
-	addr netip.Addr,
-	log logging.LeveledLogger,
-) []netip.Addr {
-	for _, mappedIP := range mappedIPs {
-		conv, ok := netip.AddrFromSlice(mappedIP)
-		if !ok {
-			log.Warnf("failed to convert mapped external IP to netip.Addr'%s'", addr.String())
-
-			continue
-		}
-		// we'd rather have an IPv4-mapped IPv6 become IPv4 so that it is usable
-		mappedAddrs = append(mappedAddrs, conv.Unmap())
-	}
-
-	return mappedAddrs
-}
-
-func (a *Agent) applyHostRewriteForUDPMux(candidateIPs []net.IP, udpAddr *net.UDPAddr) ([]net.IP, bool) {
-	mappedIPs, matched, mode, err := a.addressRewriteMapper.findExternalIPs(CandidateTypeHost, udpAddr.IP.String(), "")
+	mapped, matched, mode, err := a.addressRewriteMapper.findExternalIPs(candidateType, localIP, iface)
 	if err != nil {
-		a.log.Warnf("Address rewrite mapping is enabled but failed for %s: %v", udpAddr.IP.String(), err)
+		a.log.Warnf("Address rewrite mapping failed for %s: %v", localIP, err)
 
-		return candidateIPs, false
+		return original, candidateType == CandidateTypeHost
 	}
 	if !matched {
-		return candidateIPs, true
+		return original, true
 	}
-	if len(mappedIPs) == 0 {
-		if mode == AddressRewriteReplace {
-			return candidateIPs, false
-		}
-
-		return candidateIPs, true
+	if len(mapped) == 0 {
+		return original, mode != AddressRewriteReplace
 	}
-	if mode == AddressRewriteReplace {
-		candidateIPs = candidateIPs[:0]
+	// Mapped srflx candidates supplement the separately gathered STUN candidates.
+	if mode == AddressRewriteReplace || candidateType == CandidateTypeServerReflexive {
+		return mapped, true
 	}
 
-	return append(candidateIPs, mappedIPs...), true
+	return append(original, mapped...), true
+}
+
+// rewrittenCandidateIP preserves the transport IP when advertising an FQDN.
+func rewrittenCandidateIP(address string, fallback net.IP) net.IP {
+	if ip := net.ParseIP(address); ip != nil {
+		return ip
+	}
+
+	return fallback
 }
 
 // gatherCandidatesInternal performs the actual candidate gathering for all configured types.
-func (a *Agent) gatherCandidatesInternal(ctx context.Context, generation uint64, localUfrag string) {
+func (a *Agent) gatherCandidatesInternal(ctx context.Context, config *gatherConfig, generation uint64) {
 	var wg sync.WaitGroup
-	for _, t := range a.candidateTypes {
+	for _, t := range config.candidateTypes {
 		switch t {
 		case CandidateTypeHost:
 			wg.Add(1)
 			go func() {
-				a.gatherCandidatesLocal(ctx, a.networkTypes, generation, localUfrag)
+				a.gatherCandidatesLocal(ctx, config, generation)
 				wg.Done()
 			}()
 		case CandidateTypeServerReflexive:
-			a.gatherServerReflexiveCandidates(ctx, &wg, generation, localUfrag)
+			a.gatherServerReflexiveCandidates(ctx, &wg, config, generation)
 		case CandidateTypeRelay:
 			wg.Add(1)
 			go func() {
-				a.gatherCandidatesRelay(ctx, a.urls, generation)
+				a.gatherCandidatesRelay(ctx, config, generation)
 				wg.Done()
 			}()
 		case CandidateTypePeerReflexive, CandidateTypeUnspecified:
@@ -317,20 +516,15 @@ func (a *Agent) gatherCandidatesInternal(ctx context.Context, generation uint64,
 	wg.Wait()
 }
 
-func (a *Agent) gatherServerReflexiveCandidates(
-	ctx context.Context,
-	wg *sync.WaitGroup,
-	generation uint64,
-	localUfrag string,
-) {
+func (a *Agent) gatherServerReflexiveCandidates(ctx context.Context, wg *sync.WaitGroup, config *gatherConfig, generation uint64) {
 	replaceSrflx := a.addressRewriteMapper != nil && a.addressRewriteMapper.shouldReplace(CandidateTypeServerReflexive)
 	if !replaceSrflx {
 		wg.Add(1)
 		go func() {
 			if a.udpMuxSrflx != nil {
-				a.gatherCandidatesSrflxUDPMux(ctx, a.urls, a.networkTypes, generation, localUfrag)
+				a.gatherCandidatesSrflxUDPMux(ctx, config.urls, config.networkTypes, generation, config.localUfrag)
 			} else {
-				a.gatherCandidatesSrflx(ctx, a.urls, a.networkTypes, generation)
+				a.gatherCandidatesSrflx(ctx, config, generation)
 			}
 			wg.Done()
 		}()
@@ -338,21 +532,17 @@ func (a *Agent) gatherServerReflexiveCandidates(
 	if a.addressRewriteMapper != nil && a.addressRewriteMapper.hasCandidateType(CandidateTypeServerReflexive) {
 		wg.Add(1)
 		go func() {
-			a.gatherCandidatesSrflxMapped(ctx, a.networkTypes, generation)
+			a.gatherCandidatesSrflxMapped(ctx, config, generation)
 			wg.Done()
 		}()
 	}
 }
 
 //nolint:gocognit,gocyclo,cyclop,maintidx
-func (a *Agent) gatherCandidatesLocal(
-	ctx context.Context,
-	networkTypes []NetworkType,
-	generation uint64,
-	localUfrag string,
-) {
+func (a *Agent) gatherCandidatesLocal(ctx context.Context, config *gatherConfig, generation uint64) {
+	localUfrag, mdnsMode := config.localUfrag, config.mDNSMode
 	networks := map[string]struct{}{}
-	for _, networkType := range networkTypes {
+	for _, networkType := range config.networkTypes {
 		if networkType.IsTCP() {
 			networks[tcp] = struct{}{}
 		} else {
@@ -362,35 +552,28 @@ func (a *Agent) gatherCandidatesLocal(
 
 	// When UDPMux is enabled, skip other UDP candidates
 	if a.udpMux != nil {
-		if err := a.gatherCandidatesLocalUDPMux(ctx, generation, localUfrag); err != nil {
+		if err := a.gatherCandidatesLocalUDPMux(ctx, generation, localUfrag, mdnsMode); err != nil {
 			a.log.Warnf("Failed to create host candidate for UDPMux: %s", err)
 		}
 		delete(networks, udp)
 	}
 
-	_, localAddrs, err := localInterfaces(a.net, a.interfaceFilter, a.ipFilter, networkTypes, a.includeLoopback)
-	if err != nil {
-		a.log.Warnf("Failed to iterate local interfaces, host candidates will not be gathered %s", err)
-
-		return
-	}
-
-	for _, info := range localAddrs {
+	for _, info := range a.filteredLocalAddrs(config.localAddrs, CandidateTypeHost) {
 		addr := info.addr
 		ifaceName := info.iface
-		mappedAddrs := []netip.Addr{addr}
-		if a.shouldRewriteHostCandidates() {
-			var ok bool
-			mappedAddrs, ok = a.applyHostAddressRewrite(addr, mappedAddrs, ifaceName)
-			if !ok {
-				continue
-			}
+		mappedAddrs, ok := a.rewriteCandidateAddresses(CandidateTypeHost, addr.String(), addr.String(), ifaceName)
+		if !ok {
+			continue
 		}
 
-		for _, mappedIP := range mappedAddrs {
-			address := mappedIP.String()
+		for _, address := range mappedAddrs {
+			mappedIP, parseErr := netip.ParseAddr(address)
+			if parseErr != nil {
+				mappedIP = addr
+			}
+			mappedIP = mappedIP.Unmap()
 			var isLocationTracked bool
-			if a.mDNSMode == MulticastDNSModeQueryAndGather {
+			if mdnsMode == MulticastDNSModeQueryAndGather {
 				address = a.mDNSName
 			} else {
 				// Here, we are not doing multicast gathering, so we will need to skip this address so
@@ -405,8 +588,8 @@ func (a *Agent) gatherCandidatesLocal(
 					port int
 				}
 				var (
-					conns   []connAndPort
-					tcpType TCPType
+					conns      []connAndPort
+					extensions []CandidateExtension
 				)
 
 				switch network {
@@ -429,6 +612,7 @@ func (a *Agent) gatherCandidatesLocal(
 
 					// Handle ICE TCP passive mode
 					var muxConns []net.PacketConn
+					var err error
 					if multi, ok := a.tcpMux.(AllConnsGetter); ok {
 						a.log.Debugf("GetAllConns by ufrag: %s", localUfrag)
 						// Note: this is missing zone for IPv6 by just grabbing the IP slice
@@ -467,7 +651,7 @@ func (a *Agent) gatherCandidatesLocal(
 						// Didn't succeed with any, try the next network.
 						continue
 					}
-					tcpType = TCPTypePassive
+					extensions = []CandidateExtension{{"tcptype", TCPTypePassive.String()}}
 					// Is there a way to verify that the listen address is even
 					// accessible from the current interface.
 				case udp:
@@ -493,19 +677,22 @@ func (a *Agent) gatherCandidatesLocal(
 
 				for _, connAndPort := range conns {
 					hostConfig := CandidateHostConfig{
-						Network:   network,
-						Address:   address,
-						Port:      connAndPort.port,
-						Component: ComponentRTP,
-						TCPType:   tcpType,
+						Network:    network,
+						Address:    mappedIP.String(),
+						Port:       connAndPort.port,
+						Component:  ComponentRTP,
+						Extensions: extensions,
 						// we will still process this candidate so that we start up the right
 						// listeners.
 						IsLocationTracked: isLocationTracked,
 					}
+					if mdnsMode == MulticastDNSModeQueryAndGather {
+						hostConfig.Address = address
+					}
 
 					candidateHost, err := NewCandidateHost(&hostConfig)
 
-					if err == nil && a.mDNSMode == MulticastDNSModeQueryAndGather {
+					if err == nil && mdnsMode == MulticastDNSModeQueryAndGather {
 						err = candidateHost.setIPAddr(addr)
 					}
 
@@ -521,6 +708,7 @@ func (a *Agent) gatherCandidatesLocal(
 
 						continue
 					}
+					candidateHost.address = address
 					a.rewriteCandidatePort(&candidateHost.candidateBase, addr.String(), ifaceName)
 
 					if err := a.addCandidate(ctx, candidateHost, connAndPort.conn, &generation, false); err != nil {
@@ -560,46 +748,51 @@ func (a *Agent) gatherCandidatesLocalUDPMux(
 	ctx context.Context,
 	generation uint64,
 	localUfrag string,
+	mdnsMode MulticastDNSMode,
 ) error {
 	if a.udpMux == nil {
 		return errUDPMuxDisabled
 	}
 
 	localAddresses := a.udpMux.GetListenAddresses()
-	existingConfigs := make(map[CandidateHostConfig]struct{})
+	type hostKey struct {
+		address         string
+		port            int
+		locationTracked bool
+	}
+	existingConfigs := make(map[hostKey]struct{})
 
 	for _, addr := range localAddresses {
 		udpAddr, ok := addr.(*net.UDPAddr)
 		if !ok {
 			return errInvalidAddress
 		}
-		candidateIPs := []net.IP{udpAddr.IP}
-
-		if _, ok := a.udpMux.(*UDPMuxDefault); ok && !a.includeLoopback && udpAddr.IP.IsLoopback() {
+		if _, isDefault := a.udpMux.(*UDPMuxDefault); isDefault && !a.includeLoopback && udpAddr.IP.IsLoopback() {
 			// Unlike MultiUDPMux Default, UDPMuxDefault doesn't have
 			// a separate param to include loopback, so we respect agent config
 			continue
 		}
 
-		if a.shouldRewriteHostCandidates() {
-			var ok bool
-			candidateIPs, ok = a.applyHostRewriteForUDPMux(candidateIPs, udpAddr)
-			if !ok {
-				continue
-			}
+		if a.ipFilter != nil && !a.ipFilter(IPFilterInfo{IP: udpAddr.IP, CandidateType: CandidateTypeHost}) {
+			continue
+		}
+
+		candidateIPs, ok := a.rewriteCandidateAddresses(CandidateTypeHost, udpAddr.IP.String(), udpAddr.IP.String(), "")
+		if !ok {
+			continue
 		}
 
 		for _, candidateIP := range candidateIPs {
 			var address string
 			var isLocationTracked bool
-			if a.mDNSMode == MulticastDNSModeQueryAndGather {
+			if mdnsMode == MulticastDNSModeQueryAndGather {
 				address = a.mDNSName
 			} else {
-				address = candidateIP.String()
+				address = candidateIP
 				// Here, we are not doing multicast gathering, so we will need to skip this address so
 				// that we don't accidentally reveal location tracking information. Otherwise, the
 				// case above hides the IP behind an mDNS address.
-				isLocationTracked = shouldFilterLocationTracked(candidateIP)
+				isLocationTracked = shouldFilterLocationTracked(rewrittenCandidateIP(candidateIP, udpAddr.IP))
 			}
 
 			hostConfig := CandidateHostConfig{
@@ -614,7 +807,8 @@ func (a *Agent) gatherCandidatesLocalUDPMux(
 			// otherwise, addCandidate() detects the duplicate candidate
 			// and close its connection, invalidating all candidates
 			// that share the same connection.
-			if _, ok := existingConfigs[hostConfig]; ok {
+			key := hostKey{hostConfig.Address, hostConfig.Port, hostConfig.IsLocationTracked}
+			if _, ok := existingConfigs[key]; ok {
 				continue
 			}
 
@@ -623,13 +817,18 @@ func (a *Agent) gatherCandidatesLocalUDPMux(
 				return err
 			}
 
-			cand, err := NewCandidateHost(&hostConfig)
+			transportConfig := hostConfig
+			if mdnsMode != MulticastDNSModeQueryAndGather {
+				transportConfig.Address = rewrittenCandidateIP(address, udpAddr.IP).String()
+			}
+			cand, err := NewCandidateHost(&transportConfig)
 			if err != nil {
 				closeConnAndLog(conn, a.log, "failed to create host mux candidate: %s %d: %v", candidateIP, udpAddr.Port, err)
 
 				continue
 			}
 
+			cand.address = address
 			a.rewriteCandidatePort(&cand.candidateBase, udpAddr.IP.String(), "")
 
 			if err := a.addCandidate(ctx, cand, conn, &generation, false); err != nil {
@@ -639,7 +838,7 @@ func (a *Agent) gatherCandidatesLocalUDPMux(
 				continue
 			}
 
-			existingConfigs[hostConfig] = struct{}{}
+			existingConfigs[key] = struct{}{}
 		}
 	}
 
@@ -647,20 +846,17 @@ func (a *Agent) gatherCandidatesLocalUDPMux(
 }
 
 //nolint:gocognit,cyclop
-func (a *Agent) gatherCandidatesSrflxMapped(ctx context.Context, networkTypes []NetworkType, generation uint64) {
+func (a *Agent) gatherCandidatesSrflxMapped(ctx context.Context, config *gatherConfig, generation uint64) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
-	_, ifaces, _ := localInterfaces(a.net, a.interfaceFilter, a.ipFilter, networkTypes, a.includeLoopback)
-
-	for _, networkType := range networkTypes {
+	for _, networkType := range config.networkTypes {
 		if networkType.IsTCP() {
 			continue
 		}
 
 		network := networkType.String()
-		wg.Add(1)
-		go func() {
+		gatherForAddr := func(bindAddr *net.UDPAddr) {
 			defer wg.Done()
 
 			conn, err := listenUDPInPortRange(
@@ -669,7 +865,7 @@ func (a *Agent) gatherCandidatesSrflxMapped(ctx context.Context, networkTypes []
 				int(a.portMax),
 				int(a.portMin),
 				network,
-				&net.UDPAddr{IP: nil, Port: 0},
+				bindAddr,
 			)
 			if err != nil {
 				a.log.Warnf("Failed to listen %s: %v", network, err)
@@ -684,8 +880,8 @@ func (a *Agent) gatherCandidatesSrflxMapped(ctx context.Context, networkTypes []
 				return
 			}
 
-			iface := findIfaceForIP(ifaces, lAddr.IP)
-			addresses, ok := a.resolveSrflxAddresses(lAddr.IP, iface)
+			iface := findIfaceForIP(config.localAddrs, lAddr.IP)
+			addresses, ok := a.rewriteCandidateAddresses(CandidateTypeServerReflexive, lAddr.IP.String(), lAddr.IP.String(), iface)
 			if !ok {
 				closeConnAndLog(
 					conn, a.log, "Address rewrite mapping did not provide usable external IPs for %s", lAddr.IP.String(),
@@ -721,7 +917,7 @@ func (a *Agent) gatherCandidatesSrflxMapped(ctx context.Context, networkTypes []
 					}
 				}
 
-				if shouldFilterLocationTracked(mappedIP) {
+				if shouldFilterLocationTracked(rewrittenCandidateIP(mappedIP, currentAddr.IP)) {
 					closeConnAndLog(currentConn, a.log, "external IP is somehow filtered for location tracking reasons %s", mappedIP)
 
 					continue
@@ -729,22 +925,25 @@ func (a *Agent) gatherCandidatesSrflxMapped(ctx context.Context, networkTypes []
 
 				srflxConfig := CandidateServerReflexiveConfig{
 					Network:   network,
-					Address:   mappedIP.String(),
+					Address:   rewrittenCandidateIP(mappedIP, currentAddr.IP).String(),
 					Port:      currentAddr.Port,
 					Component: ComponentRTP,
-					RelAddr:   currentAddr.IP.String(),
-					RelPort:   currentAddr.Port,
+					Extensions: []CandidateExtension{
+						{Key: "raddr", Value: currentAddr.IP.String()},
+						{Key: "rport", Value: strconv.Itoa(currentAddr.Port)},
+					},
 				}
 				candidate, err := NewCandidateServerReflexive(&srflxConfig)
 				if err != nil {
 					closeConnAndLog(currentConn, a.log, "failed to create server reflexive candidate: %s %s %d: %v",
 						network,
-						mappedIP.String(),
+						mappedIP,
 						currentAddr.Port,
 						err)
 
 					continue
 				}
+				candidate.address = mappedIP
 				a.rewriteCandidatePort(&candidate.candidateBase, lAddr.IP.String(), iface)
 
 				if err := a.addCandidate(ctx, candidate, currentConn, &generation, false); err != nil {
@@ -752,7 +951,21 @@ func (a *Agent) gatherCandidatesSrflxMapped(ctx context.Context, networkTypes []
 					a.cleanupCandidate(candidate, currentConn, "failed")
 				}
 			}
-		}()
+		}
+
+		if a.ipFilter == nil && a.interfaceFilter == nil {
+			wg.Add(1)
+			go gatherForAddr(&net.UDPAddr{})
+
+			continue
+		}
+		for _, info := range a.filteredLocalAddrs(config.localAddrs, CandidateTypeServerReflexive) {
+			if networkType.IsIPv4() != info.addr.Is4() {
+				continue
+			}
+			wg.Add(1)
+			go gatherForAddr(&net.UDPAddr{IP: info.addr.AsSlice(), Zone: info.addr.Zone()})
+		}
 	}
 }
 
@@ -782,6 +995,9 @@ func (a *Agent) gatherCandidatesSrflxUDPMux(
 				if !ok {
 					a.log.Warn("Failed to cast udpMuxSrflx listen address to UDPAddr")
 
+					continue
+				}
+				if a.ipFilter != nil && !a.ipFilter(IPFilterInfo{IP: udpAddr.IP, CandidateType: CandidateTypeServerReflexive}) {
 					continue
 				}
 				wg.Add(1)
@@ -824,8 +1040,10 @@ func (a *Agent) gatherCandidatesSrflxUDPMux(
 						Address:   ip.String(),
 						Port:      port,
 						Component: ComponentRTP,
-						RelAddr:   localAddr.IP.String(),
-						RelPort:   localAddr.Port,
+						Extensions: []CandidateExtension{
+							{Key: "raddr", Value: localAddr.IP.String()},
+							{Key: "rport", Value: strconv.Itoa(localAddr.Port)},
+						},
 					}
 					cand, err := NewCandidateServerReflexive(&srflxConfig)
 					if err != nil {
@@ -867,23 +1085,12 @@ func getXORMappedAddr(
 }
 
 //nolint:cyclop,gocognit
-func (a *Agent) gatherCandidatesSrflx(
-	ctx context.Context, urls []*stun.URI, networkTypes []NetworkType, generation uint64,
-) {
+func (a *Agent) gatherCandidatesSrflx(ctx context.Context, config *gatherConfig, generation uint64) {
+	urls, localAddrs := config.urls, a.filteredLocalAddrs(config.localAddrs, CandidateTypeServerReflexive)
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
 	useFilteredLocalAddrs := a.interfaceFilter != nil || a.ipFilter != nil
-	localAddrs := []ifaceAddr{}
-	if useFilteredLocalAddrs {
-		_, addrs, err := localInterfaces(a.net, a.interfaceFilter, a.ipFilter, networkTypes, a.includeLoopback)
-		if err != nil {
-			a.log.Warnf("Failed to iterate local interfaces, srflx candidates will not be gathered %s", err)
-
-			return
-		}
-		localAddrs = addrs
-	}
 
 	gatherForURL := func(url stun.URI, network string, listenAddr *net.UDPAddr) {
 		defer wg.Done()
@@ -951,8 +1158,10 @@ func (a *Agent) gatherCandidatesSrflx(
 			Address:   ip.String(),
 			Port:      port,
 			Component: ComponentRTP,
-			RelAddr:   lAddr.IP.String(),
-			RelPort:   lAddr.Port,
+			Extensions: []CandidateExtension{
+				{Key: "raddr", Value: lAddr.IP.String()},
+				{Key: "rport", Value: strconv.Itoa(lAddr.Port)},
+			},
 		}
 		candidate, err := NewCandidateServerReflexive(&srflxConfig)
 		if err != nil {
@@ -969,7 +1178,7 @@ func (a *Agent) gatherCandidatesSrflx(
 		}
 	}
 
-	for _, networkType := range networkTypes {
+	for _, networkType := range config.networkTypes {
 		if networkType.IsTCP() {
 			continue
 		}
@@ -1006,27 +1215,23 @@ func (a *Agent) gatherCandidatesSrflx(
 }
 
 //nolint:maintidx,gocognit,gocyclo,cyclop
-func (a *Agent) gatherCandidatesRelay(ctx context.Context, urls []*stun.URI, generation uint64) {
+func (a *Agent) gatherCandidatesRelay(ctx context.Context, config *gatherConfig, generation uint64) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
-	_, ifaces, _ := localInterfaces(a.net, a.interfaceFilter, a.ipFilter, a.networkTypes, a.includeLoopback)
 
 	useFilteredLocalAddrs := a.interfaceFilter != nil || a.ipFilter != nil
-	localAddrs := []ifaceAddr{}
-	if useFilteredLocalAddrs {
-		localAddrs = append(localAddrs, ifaces...)
-		if len(localAddrs) == 0 {
-			return
-		}
+	localAddrs := a.filteredLocalAddrs(config.localAddrs, CandidateTypeRelay)
+	if useFilteredLocalAddrs && len(localAddrs) == 0 {
+		return
 	}
 
-	relayNetworks := relayNetworkTypesForConfiguredCandidates(a.networkTypes)
+	relayNetworks := relayNetworkTypesForConfiguredCandidates(config.networkTypes)
 	if len(relayNetworks) == 0 {
 		return
 	}
 	requestedFamily := requestedRelayAddressFamily(relayNetworks)
 
-	for _, url := range urls {
+	for _, url := range config.urls {
 		switch {
 		case url.Scheme != stun.SchemeTypeTURN && url.Scheme != stun.SchemeTypeTURNS:
 			continue
@@ -1042,7 +1247,7 @@ func (a *Agent) gatherCandidatesRelay(ctx context.Context, urls []*stun.URI, gen
 
 		urlProto := effectiveURLProtoType(*url)
 
-		networkTypes := turnNetworkTypesForURL(*url, a.turnTransportProtocols)
+		networkTypes := turnNetworkTypesForURL(*url, config.turnTransportProtocols)
 		if len(networkTypes) == 0 {
 			continue
 		}
@@ -1158,7 +1363,7 @@ func (a *Agent) gatherCandidatesRelay(ctx context.Context, urls []*stun.URI, gen
 							return
 						}
 
-						conn, connectErr := dtls.ClientWithOptions(&fakenet.PacketConn{Conn: udpConn}, udpConn.RemoteAddr(),
+						conn, connectErr := dtls.Client(&fakenet.PacketConn{Conn: udpConn}, udpConn.RemoteAddr(),
 							dtls.WithServerName(url.Host),
 							dtls.WithInsecureSkipVerify(a.insecureSkipVerify), //nolint:gosec
 							dtls.WithLoggerFactory(a.loggerFactory),
@@ -1281,13 +1486,13 @@ func (a *Agent) gatherCandidatesRelay(ctx context.Context, urls []*stun.URI, gen
 
 					// Relay allocations currently produce UDP relay endpoints regardless of
 					// whether the TURN control connection uses UDP/TCP/TLS/DTLS.
-					a.addRelayCandidates(ctx, generation, relayEndpoint{
+					a.addRelayCandidates(ctx, generation, config.networkTypes, relayEndpoint{
 						network:  udp,
 						address:  rAddr.IP,
 						port:     rAddr.Port,
 						relAddr:  relAddr,
 						relPort:  relPort,
-						iface:    findIfaceForIP(ifaces, net.ParseIP(relAddr)),
+						iface:    findIfaceForIP(localAddrs, net.ParseIP(relAddr)),
 						protocol: relayProtocol,
 						conn:     relayConn,
 						onClose: func() error {
@@ -1316,75 +1521,6 @@ type relayEndpoint struct {
 	closeConn func()
 }
 
-func (a *Agent) resolveRelayAddresses(ep relayEndpoint) ([]net.IP, bool) {
-	addresses := []net.IP{ep.address}
-	if !a.shouldRewriteCandidateType(CandidateTypeRelay) {
-		return addresses, true
-	}
-
-	mappedIPs, matched, mode, err := a.addressRewriteMapper.findExternalIPs(
-		CandidateTypeRelay,
-		ep.relAddr,
-		ep.iface,
-	)
-	if err != nil {
-		return nil, false
-	}
-	if !matched {
-		return addresses, true
-	}
-	if len(mappedIPs) == 0 {
-		if mode == AddressRewriteReplace {
-			a.log.Warnf("Address rewrite mapping returned no external relay addresses for %s", ep.relAddr)
-
-			return nil, false
-		}
-
-		return addresses, true
-	}
-	if mode == AddressRewriteReplace {
-		return mappedIPs, true
-	}
-
-	return append(addresses, mappedIPs...), true
-}
-
-func (a *Agent) resolveSrflxAddresses(localIP net.IP, iface string) ([]net.IP, bool) {
-	addresses := []net.IP{localIP}
-	if !a.shouldRewriteCandidateType(CandidateTypeServerReflexive) {
-		return addresses, true
-	}
-
-	mappedIPs, matched, mode, err := a.addressRewriteMapper.findExternalIPs(
-		CandidateTypeServerReflexive,
-		localIP.String(),
-		iface,
-	)
-	if err != nil {
-		a.log.Warnf("Address rewrite mapping is enabled but no external IP is found for %s: %v", localIP.String(), err)
-
-		return nil, false
-	}
-
-	if !matched {
-		return addresses, true
-	}
-
-	if len(mappedIPs) == 0 {
-		if mode == AddressRewriteReplace {
-			return nil, false
-		}
-
-		return addresses, true
-	}
-
-	if mode == AddressRewriteReplace {
-		return mappedIPs, true
-	}
-
-	return mappedIPs, true
-}
-
 func findIfaceForIP(ifaces []ifaceAddr, ip net.IP) string {
 	if ip == nil {
 		return ""
@@ -1399,15 +1535,17 @@ func findIfaceForIP(ifaces []ifaceAddr, ip net.IP) string {
 }
 
 func (a *Agent) createRelayCandidate(
-	ctx context.Context, ep relayEndpoint, ip net.IP, generation uint64, onClose func() error,
+	ctx context.Context, ep relayEndpoint, ip string, generation uint64, onClose func() error,
 ) error {
 	relayConfig := CandidateRelayConfig{
-		Network:       ep.network,
-		Component:     ComponentRTP,
-		Address:       ip.String(),
-		Port:          ep.port,
-		RelAddr:       ep.relAddr,
-		RelPort:       ep.relPort,
+		Network:   ep.network,
+		Component: ComponentRTP,
+		Address:   rewrittenCandidateIP(ip, ep.address).String(),
+		Port:      ep.port,
+		Extensions: []CandidateExtension{
+			{Key: "raddr", Value: ep.relAddr},
+			{Key: "rport", Value: strconv.Itoa(ep.relPort)},
+		},
 		RelayProtocol: ep.protocol,
 		OnClose:       onClose,
 	}
@@ -1417,6 +1555,7 @@ func (a *Agent) createRelayCandidate(
 
 		return err
 	}
+	candidate.address = ip
 	a.rewriteCandidatePort(&candidate.candidateBase, ep.relAddr, ep.iface)
 
 	if err := a.addCandidate(ctx, candidate, ep.conn, &generation, false); err != nil {
@@ -1431,12 +1570,12 @@ func (a *Agent) createRelayCandidate(
 	return nil
 }
 
-func (a *Agent) addRelayCandidates(ctx context.Context, generation uint64, ep relayEndpoint) { //nolint:cyclop
+func (a *Agent) addRelayCandidates(ctx context.Context, generation uint64, networkTypes []NetworkType, ep relayEndpoint) { //nolint:cyclop
 	if ep.conn == nil || ep.address == nil {
 		return
 	}
 
-	addresses, ok := a.resolveRelayAddresses(ep)
+	addresses, ok := a.rewriteCandidateAddresses(CandidateTypeRelay, ep.address.String(), ep.relAddr, ep.iface)
 	if !ok {
 		a.closeRelayEndpoint(ep)
 
@@ -1444,8 +1583,9 @@ func (a *Agent) addRelayCandidates(ctx context.Context, generation uint64, ep re
 	}
 
 	// Candidate families are independent of the transport used to reach TURN.
-	allowedNetworks := relayNetworkTypesForConfiguredCandidates(a.networkTypes)
-	addresses = slices.DeleteFunc(addresses, func(ip net.IP) bool {
+	allowedNetworks := relayNetworkTypesForConfiguredCandidates(networkTypes)
+	addresses = slices.DeleteFunc(addresses, func(address string) bool {
+		ip := rewrittenCandidateIP(address, ep.address)
 		network := NetworkTypeUDP6
 		if ip.To4() != nil {
 			network = NetworkTypeUDP4
@@ -1490,64 +1630,4 @@ func (a *Agent) closeRelayEndpoint(ep relayEndpoint) {
 			a.log.Warnf("Failed to close filtered relay connection: %v", err)
 		}
 	}
-}
-
-// startNetworkMonitoring starts a goroutine that periodically checks for network changes
-// and re-gathers candidates when changes are detected. This is only used with GatherContinually policy.
-func (a *Agent) startNetworkMonitoring(ctx context.Context, generation uint64, localUfrag string) {
-	ticker := time.NewTicker(a.networkMonitorInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if a.detectNetworkChanges() {
-				a.gatherCandidatesInternal(ctx, generation, localUfrag)
-			}
-		}
-	}
-}
-
-// detectNetworkChanges checks if the network interfaces have changed since the last check.
-func (a *Agent) detectNetworkChanges() bool {
-	// Try to refresh interfaces if using stdnet
-	if stdNet, ok := a.net.(*stdnet.Net); ok {
-		if err := stdNet.UpdateInterfaces(); err != nil {
-			a.log.Warnf("Failed to update interfaces: %v", err)
-		}
-	}
-
-	_, currentAddrs, err := localInterfaces(
-		a.net,
-		a.interfaceFilter,
-		a.ipFilter,
-		a.networkTypes,
-		a.includeLoopback,
-	)
-	if err != nil {
-		a.log.Warnf("Failed to get local interfaces during network monitoring: %v", err)
-
-		return false
-	}
-
-	currentInterfaces := make(map[string]netip.Addr)
-	for _, info := range currentAddrs {
-		key := info.addr.String()
-		currentInterfaces[key] = info.addr
-	}
-
-	hasAdditions := false
-
-	for key, addr := range currentInterfaces {
-		if _, exists := a.lastKnownInterfaces[key]; !exists {
-			a.log.Infof("New IP address detected: %s", addr)
-			hasAdditions = true
-		}
-	}
-
-	a.lastKnownInterfaces = currentInterfaces
-
-	return hasAdditions
 }

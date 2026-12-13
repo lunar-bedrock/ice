@@ -6,6 +6,8 @@ package ice
 import (
 	"fmt"
 	"net"
+	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -21,7 +23,7 @@ const (
 // AddressRewriteRule represents a rule for remapping candidate addresses.
 type AddressRewriteRule struct {
 	// External are the 1:1 external addresses to advertise for this rule. At
-	// least one valid, non-empty IP address is required.
+	// least one valid IP address or FQDN is required.
 	External []string
 	// Local optionally pins this rule to a specific local address. When set,
 	// external IPs map to that address regardless of IP family. When empty,
@@ -51,71 +53,64 @@ type AddressRewriteRule struct {
 	NewPort      int
 }
 
+var fqdnRegex = regexp.MustCompile(`^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+
+func validateFQDN(val string) bool {
+	val = strings.TrimSuffix(val, ".")
+
+	return len(val) <= 253 && fqdnRegex.MatchString(val)
+}
+
 func validateIPString(ipStr string) (net.IP, bool, error) {
 	ip := net.ParseIP(ipStr)
 	if ip == nil {
-		return nil, false, ErrInvalidNAT1To1IPMapping
+		return nil, false, ErrInvalidAddressRewriteMapping
 	}
 
 	return ip, (ip.To4() != nil), nil
 }
 
-// ipMapping holds the mapping of local and external IP address
-//
-//	for a particular IP family.
+// ipMapping holds a rule's external addresses for one local IP family.
 type ipMapping struct {
-	ipSole      []net.IP            // When non-empty, these are the catch-all external IPs for one local IP family
-	ipMap       map[string][]net.IP // Local-to-external IP mapping (k: local, v: external IPs)
-	valid       bool                // If not set any external IP, valid is false
-	catchAllSet bool
-}
-
-func newIPMapping() ipMapping {
-	return ipMapping{
-		ipMap: make(map[string][]net.IP),
-	}
-}
-
-func (m *ipMapping) addSoleIP(ip net.IP) {
-	m.ipSole = append(m.ipSole, ip)
-	m.valid = true
-	m.catchAllSet = true
+	addresses []string
+	valid     bool // A valid empty mapping suppresses candidates in replace mode.
 }
 
 func addExternalMappings(
 	external []string,
 	ruleMapping *addressRewriteRuleMapping,
-	hasLocalAddr bool,
 	localAddr net.IP,
-	localIsIPv4 bool,
 ) (bool, error) {
 	added := false
 
 	for _, raw := range external {
 		extIPStr := strings.TrimSpace(raw)
-		ipPair := strings.Split(extIPStr, "/")
-		if len(ipPair) != 1 {
-			return false, ErrInvalidNAT1To1IPMapping
-		}
-
-		extIP, isExtIPv4, err := validateIPString(ipPair[0])
-		if err != nil {
+		extIP, isExtIPv4, err := validateIPString(extIPStr)
+		if err != nil && !validateFQDN(extIPStr) {
 			return false, err
 		}
-
-		targetLocalIPv4 := isExtIPv4
-		if hasLocalAddr {
-			targetLocalIPv4 = localIsIPv4
+		if extIP != nil {
+			extIPStr = extIP.String()
+		}
+		families := []bool{isExtIPv4}
+		if extIP == nil {
+			families = []bool{true, false}
+		}
+		if localAddr != nil {
+			families = []bool{localAddr.To4() != nil}
 		} else if ruleMapping.cidr != nil {
-			targetLocalIPv4 = ruleMapping.cidr.IP.To4() != nil
+			families = []bool{ruleMapping.cidr.IP.To4() != nil}
 		}
 
-		if !ruleMapping.isFamilyAllowed(targetLocalIPv4) {
-			continue
+		for _, ipv4 := range families {
+			if !ruleMapping.isFamilyAllowed(ipv4) {
+				continue
+			}
+			mapping := ruleMapping.mappingForFamily(ipv4)
+			mapping.addresses = append(mapping.addresses, extIPStr)
+			mapping.valid = true
+			added = true
 		}
-
-		ruleMapping.addImplicitMapping(extIP, targetLocalIPv4, hasLocalAddr, localAddr)
-		added = true
 	}
 
 	return added, nil
@@ -124,57 +119,24 @@ func addExternalMappings(
 func maybeMarkEmptyMapping(
 	ruleMapping *addressRewriteRuleMapping,
 	added bool,
-	hasLocalAddr bool,
-	localIsIPv4 bool,
 	localAddr net.IP,
 ) {
 	if added {
 		return
 	}
 
-	if hasLocalAddr {
+	if localAddr != nil {
+		localIsIPv4 := localAddr.To4() != nil
 		if ruleMapping.isFamilyAllowed(localIsIPv4) {
 			family := ruleMapping.mappingForFamily(localIsIPv4)
-			family.ipMap[localAddr.String()] = nil
 			family.valid = true
 		}
 
 		return
 	}
 
-	if ruleMapping.allowIPv4 {
-		ruleMapping.ipv4Mapping.valid = true
-		ruleMapping.ipv4Mapping.catchAllSet = true
-	}
-	if ruleMapping.allowIPv6 {
-		ruleMapping.ipv6Mapping.valid = true
-		ruleMapping.ipv6Mapping.catchAllSet = true
-	}
-}
-
-func (m *ipMapping) addIPMapping(locIP, extIP net.IP) {
-	locIPStr := locIP.String()
-
-	m.ipMap[locIPStr] = append(m.ipMap[locIPStr], extIP)
-	m.valid = true
-}
-
-func cloneIPs(src []net.IP) []net.IP {
-	if len(src) == 0 {
-		return nil
-	}
-
-	cloned := make([]net.IP, 0, len(src))
-	for _, ip := range src {
-		if ip == nil {
-			continue
-		}
-		copied := make(net.IP, len(ip))
-		copy(copied, ip)
-		cloned = append(cloned, copied)
-	}
-
-	return cloned
+	ruleMapping.ipv4Mapping.valid = ruleMapping.allowIPv4
+	ruleMapping.ipv6Mapping.valid = ruleMapping.allowIPv6
 }
 
 type addressRewriteRuleMapping struct {
@@ -207,20 +169,6 @@ func (m *addressRewriteRuleMapping) isFamilyAllowed(isLocalIPv4 bool) bool {
 	return m.allowIPv6
 }
 
-func (m *addressRewriteRuleMapping) addImplicitMapping(
-	extIP net.IP,
-	isLocalIPv4 bool,
-	hasLocalAddr bool,
-	localAddr net.IP,
-) {
-	mapping := m.mappingForFamily(isLocalIPv4)
-	if hasLocalAddr {
-		mapping.addIPMapping(localAddr, extIP)
-	} else {
-		mapping.addSoleIP(extIP)
-	}
-}
-
 type addressRewriteMapper struct {
 	rulesByCandidateType map[CandidateType][]*addressRewriteRuleMapping
 }
@@ -241,7 +189,7 @@ func newAddressRewriteMapper(rules []AddressRewriteRule) (*addressRewriteMapper,
 			candidateType = CandidateTypeHost
 		}
 		if candidateType == CandidateTypePeerReflexive {
-			return nil, ErrUnsupportedNAT1To1IPCandidateType
+			return nil, ErrUnsupportedAddressRewriteCandidateType
 		}
 
 		mode := rule.Mode
@@ -249,13 +197,12 @@ func newAddressRewriteMapper(rules []AddressRewriteRule) (*addressRewriteMapper,
 			mode = defaultAddressRewriteMode(candidateType)
 		}
 
+		rule.Local = strings.TrimSpace(rule.Local)
 		ruleMapping := &addressRewriteRuleMapping{
-			rule:        rule,
-			mode:        mode,
-			ipv4Mapping: newIPMapping(),
-			ipv6Mapping: newIPMapping(),
-			allowIPv4:   true,
-			allowIPv6:   true,
+			rule:      rule,
+			mode:      mode,
+			allowIPv4: true,
+			allowIPv6: true,
 		}
 
 		if len(rule.Networks) > 0 {
@@ -276,34 +223,32 @@ func newAddressRewriteMapper(rules []AddressRewriteRule) (*addressRewriteMapper,
 		if rule.CIDR != "" {
 			_, ipNet, err := net.ParseCIDR(rule.CIDR)
 			if err != nil {
-				return nil, ErrInvalidNAT1To1IPMapping
+				return nil, ErrInvalidAddressRewriteMapping
 			}
 			ruleMapping.cidr = ipNet
 		}
 
 		var (
-			localAddr    net.IP
-			localIsIPv4  bool
-			hasLocalAddr bool
-			err          error
+			localAddr net.IP
+			err       error
 		)
-		if trimmedLocal := strings.TrimSpace(rule.Local); trimmedLocal != "" {
-			localAddr, localIsIPv4, err = validateIPString(trimmedLocal)
+		if rule.Local != "" {
+			localAddr, _, err = validateIPString(rule.Local)
 			if err != nil {
 				return nil, err
 			}
-			hasLocalAddr = true
 
 			if ruleMapping.cidr != nil && !ruleMapping.cidr.Contains(localAddr) {
-				return nil, fmt.Errorf("%w: Invalid local IP is outside CIDR", ErrInvalidNAT1To1IPMapping)
+				return nil, fmt.Errorf("%w: Invalid local IP is outside CIDR", ErrInvalidAddressRewriteMapping)
 			}
+			ruleMapping.rule.Local = localAddr.String()
 		}
 
-		added, mapErr := addExternalMappings(rule.External, ruleMapping, hasLocalAddr, localAddr, localIsIPv4)
+		added, mapErr := addExternalMappings(rule.External, ruleMapping, localAddr)
 		if mapErr != nil {
 			return nil, mapErr
 		}
-		maybeMarkEmptyMapping(ruleMapping, added, hasLocalAddr, localIsIPv4, localAddr)
+		maybeMarkEmptyMapping(ruleMapping, added, localAddr)
 
 		if ruleMapping.hasMappings() {
 			mapper.rulesByCandidateType[candidateType] = append(mapper.rulesByCandidateType[candidateType], ruleMapping)
@@ -318,14 +263,7 @@ func newAddressRewriteMapper(rules []AddressRewriteRule) (*addressRewriteMapper,
 }
 
 func (m *addressRewriteMapper) hasCandidateType(candidateType CandidateType) bool {
-	rules := m.rulesByCandidateType[candidateType]
-	for _, rule := range rules {
-		if rule.hasMappings() {
-			return true
-		}
-	}
-
-	return false
+	return len(m.rulesByCandidateType[candidateType]) > 0
 }
 
 func (m *addressRewriteMapper) shouldReplace(candidateType CandidateType) bool {
@@ -342,7 +280,7 @@ func (m *addressRewriteMapper) findExternalIPs(
 	candidateType CandidateType,
 	localIPStr string,
 	iface string,
-) ([]net.IP, bool, AddressRewriteMode, error) {
+) ([]string, bool, AddressRewriteMode, error) {
 	locIP, isLocIPv4, err := validateIPString(localIPStr)
 	if err != nil {
 		return nil, false, addressRewriteModeUnspecified, err
@@ -372,18 +310,16 @@ func (m *addressRewriteMapper) findExternalPort(
 			continue
 		}
 
-		ipMapping, ok := ruleMappingForLookup(rule, locIP, isLocIPv4, iface)
+		_, ok := ruleMappingForLookup(rule, locIP, isLocIPv4, iface)
 		if !ok {
 			continue
 		}
-		if _, ok = ipMapping.ipMap[locIP.String()]; ok {
+		if rule.rule.Local != "" {
 			return rule.rule.NewPort
 		}
-		if ipMapping.catchAllSet {
-			if spec := catchAllSpecificity(rule, iface); spec > bestSpec {
-				mappedPort = rule.rule.NewPort
-				bestSpec = spec
-			}
+		if spec := catchAllSpecificity(rule, iface); spec > bestSpec {
+			mappedPort = rule.rule.NewPort
+			bestSpec = spec
 		}
 	}
 
@@ -400,6 +336,9 @@ func ruleMappingForLookup(
 		return nil, false
 	}
 	if rule.cidr != nil && !rule.cidr.Contains(locIP) {
+		return nil, false
+	}
+	if rule.rule.Local != "" && rule.rule.Local != locIP.String() {
 		return nil, false
 	}
 
@@ -430,11 +369,10 @@ func evaluateRewriteRules(
 	locIP net.IP,
 	isLocIPv4 bool,
 	iface string,
-) (ips []net.IP, matched bool, mode AddressRewriteMode) {
+) (ips []string, matched bool, mode AddressRewriteMode) {
 	var (
-		catchAll     []net.IP
+		catchAll     []string
 		catchAllMode AddressRewriteMode
-		hasCatchAll  bool
 		bestSpec     = -1
 	)
 
@@ -444,25 +382,19 @@ func evaluateRewriteRules(
 			continue
 		}
 
-		if explicit, ok := ipMapping.ipMap[locIP.String()]; ok {
-			cloned := cloneIPs(explicit)
-
-			return cloned, true, rule.mode
+		if rule.rule.Local != "" {
+			return slices.Clone(ipMapping.addresses), true, rule.mode
 		}
 
-		if ipMapping.catchAllSet {
-			spec := catchAllSpecificity(rule, iface)
-			if !hasCatchAll || spec > bestSpec {
-				catchAll = cloneIPs(ipMapping.ipSole)
-				catchAllMode = rule.mode
-				hasCatchAll = true
-				bestSpec = spec
-			}
+		if spec := catchAllSpecificity(rule, iface); spec > bestSpec {
+			catchAll = ipMapping.addresses
+			catchAllMode = rule.mode
+			bestSpec = spec
 		}
 	}
 
-	if hasCatchAll {
-		return catchAll, true, catchAllMode
+	if bestSpec >= 0 {
+		return slices.Clone(catchAll), true, catchAllMode
 	}
 
 	return nil, false, addressRewriteModeUnspecified

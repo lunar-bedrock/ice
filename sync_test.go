@@ -8,18 +8,62 @@ package ice
 import (
 	"context"
 	"io"
+	"net"
+	"os"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 	"github.com/stretchr/testify/require"
 )
+
+type deadlineBlockingPacketConn struct {
+	*blockingWritePacketConn
+	writeDeadlineSet  chan struct{}
+	writeDeadlineOnce sync.Once
+}
+
+func newDeadlineBlockingPacketConn() *deadlineBlockingPacketConn {
+	return &deadlineBlockingPacketConn{
+		blockingWritePacketConn: newBlockingWritePacketConn(),
+		writeDeadlineSet:        make(chan struct{}),
+	}
+}
+
+func (b *deadlineBlockingPacketConn) WriteTo([]byte, net.Addr) (int, error) {
+	b.writeStartedOnce.Do(func() {
+		close(b.writeStarted)
+	})
+
+	select {
+	case <-b.closed:
+		return 0, io.ErrClosedPipe
+	case <-b.writeDeadlineSet:
+		return 0, os.ErrDeadlineExceeded
+	}
+}
+
+func (b *deadlineBlockingPacketConn) SetDeadline(t time.Time) error {
+	return b.SetWriteDeadline(t)
+}
+
+func (b *deadlineBlockingPacketConn) SetWriteDeadline(t time.Time) error {
+	if !t.IsZero() {
+		b.writeDeadlineOnce.Do(func() {
+			close(b.writeDeadlineSet)
+		})
+	}
+
+	return nil
+}
 
 func TestUDPMuxWriteWatchdogIdleClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pc := newDeadlineBlockingPacketConn()
-		mux := NewUDPMuxDefault(UDPMuxParams{UDPConn: pc})
+		mux, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: pc})
+		require.NoError(t, err)
 		defer func() { require.NoError(t, mux.Close()) }()
 		idle, err := mux.GetConn("idle", pc.LocalAddr())
 		require.NoError(t, err)
@@ -55,11 +99,12 @@ func TestUDPMuxWriteWatchdogIdleClose(t *testing.T) {
 
 func TestAgentCloseAbortsBlockedUDPMuxWrite(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		agent, err := NewAgent(&AgentConfig{MulticastDNSMode: MulticastDNSModeDisabled})
+		agent, err := NewAgent(WithMulticastDNSMode(MulticastDNSModeDisabled))
 		require.NoError(t, err)
 
 		udpConn := newDeadlineBlockingPacketConn()
-		udpMux := NewUDPMuxDefault(UDPMuxParams{UDPConn: udpConn})
+		udpMux, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: udpConn})
+		require.NoError(t, err)
 		defer func() {
 			_ = udpMux.Close()
 		}()
@@ -111,16 +156,17 @@ func TestAgentCloseAbortsBlockedUDPMuxWrite(t *testing.T) {
 func TestAgentCloseAbortsBlockedUDPMuxSrflxGatherWrite(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		udpConn := newDeadlineBlockingPacketConn()
-		udpMux := NewUniversalUDPMuxDefault(UniversalUDPMuxParams{UDPConn: udpConn})
+		udpMux, err := NewUniversalUDPMuxDefault(UniversalUDPMuxParams{UDPConn: udpConn})
+		require.NoError(t, err)
 		defer func() {
 			_ = udpMux.Close()
 		}()
-
-		agent, err := NewAgent(&AgentConfig{MulticastDNSMode: MulticastDNSModeDisabled, NetworkTypes: []NetworkType{NetworkTypeUDP4}, CandidateTypes: []CandidateType{CandidateTypeServerReflexive}, Urls: []*stun.URI{{Scheme: stun.SchemeTypeSTUN, Host: "192.0.2.2", Port: 3478}}, UDPMuxSrflx: udpMux})
+		agentGatherOptions := []GatherOption{WithNetworkTypes([]NetworkType{NetworkTypeUDP4}), WithCandidateTypes([]CandidateType{CandidateTypeServerReflexive}), WithURLs([]*stun.URI{{Scheme: stun.SchemeTypeSTUN, Host: "192.0.2.2", Port: 3478}})}
+		agent, err := NewAgent(WithMulticastDNSMode(MulticastDNSModeDisabled), WithUDPMuxSrflx(udpMux))
 		require.NoError(t, err)
 
 		require.NoError(t, agent.OnCandidate(func(Candidate) {}))
-		require.NoError(t, agent.GatherCandidates())
+		require.NoError(t, agent.Gather(agentGatherOptions...))
 
 		select {
 		case <-udpConn.writeStarted:
@@ -145,15 +191,16 @@ func TestAgentCloseAbortsBlockedUDPMuxSrflxGatherWrite(t *testing.T) {
 func TestAgentCloseDoesNotAbortOtherAgentUDPMuxSrflxGatherWrite(t *testing.T) { //nolint:cyclop
 	synctest.Test(t, func(t *testing.T) {
 		udpConn := newDeadlineBlockingPacketConn()
-		udpMux := NewUniversalUDPMuxDefault(UniversalUDPMuxParams{UDPConn: udpConn})
+		udpMux, err := NewUniversalUDPMuxDefault(UniversalUDPMuxParams{UDPConn: udpConn})
+		require.NoError(t, err)
 		defer func() {
 			_ = udpMux.Close()
 		}()
 
+		agentGatherOptions := []GatherOption{WithNetworkTypes([]NetworkType{NetworkTypeUDP4}), WithCandidateTypes([]CandidateType{CandidateTypeServerReflexive}), WithURLs([]*stun.URI{{Scheme: stun.SchemeTypeSTUN, Host: "192.0.2.2", Port: 3478}})}
 		newSrflxAgent := func(t *testing.T) *Agent {
 			t.Helper()
-
-			agent, err := NewAgent(&AgentConfig{MulticastDNSMode: MulticastDNSModeDisabled, NetworkTypes: []NetworkType{NetworkTypeUDP4}, CandidateTypes: []CandidateType{CandidateTypeServerReflexive}, Urls: []*stun.URI{{Scheme: stun.SchemeTypeSTUN, Host: "192.0.2.2", Port: 3478}}, UDPMuxSrflx: udpMux})
+			agent, err := NewAgent(WithMulticastDNSMode(MulticastDNSModeDisabled), WithUDPMuxSrflx(udpMux))
 			require.NoError(t, err)
 
 			return agent
@@ -170,7 +217,7 @@ func TestAgentCloseDoesNotAbortOtherAgentUDPMuxSrflxGatherWrite(t *testing.T) { 
 		}()
 
 		require.NoError(t, agent2.OnCandidate(func(Candidate) {}))
-		require.NoError(t, agent2.GatherCandidates())
+		require.NoError(t, agent2.Gather(agentGatherOptions...))
 
 		select {
 		case <-udpConn.writeStarted:
@@ -219,18 +266,20 @@ func TestAgentCloseDoesNotAbortOtherAgentUDPMuxSrflxGatherWrite(t *testing.T) { 
 func TestAgentCloseClearsSharedUDPMuxAbortDeadlineForOtherAgent(t *testing.T) { //nolint:cyclop
 	synctest.Test(t, func(t *testing.T) {
 		udpConn := newBlockingDeadlinePacketConn()
-		udpMux := NewUDPMuxDefault(UDPMuxParams{UDPConn: udpConn})
+		udpMux, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: udpConn})
+		require.NoError(t, err)
 		defer func() {
 			_ = udpMux.Close()
 		}()
 
 		newMuxAgent := func(t *testing.T) *Agent {
 			t.Helper()
-
-			agent, err := NewAgent(&AgentConfig{MulticastDNSMode: MulticastDNSModeDisabled, NetworkTypes: []NetworkType{NetworkTypeUDP4}, CandidateTypes: []CandidateType{CandidateTypeHost}, UDPMux: udpMux, IncludeLoopback: true})
+			agentGatherOptions := []GatherOption{WithNetworkTypes([]NetworkType{NetworkTypeUDP4}), WithCandidateTypes([]CandidateType{CandidateTypeHost})}
+			var agent *Agent
+			agent, err = NewAgent(WithMulticastDNSMode(MulticastDNSModeDisabled), WithUDPMux(udpMux), WithIncludeLoopback())
 			require.NoError(t, err)
 
-			require.NoError(t, agent.gatherCandidatesLocalUDPMux(context.Background(), agent.gatherGeneration, agent.localUfrag))
+			gatherAndCollectCandidates(t, agent, agentGatherOptions...)
 
 			return agent
 		}
@@ -248,7 +297,8 @@ func TestAgentCloseClearsSharedUDPMuxAbortDeadlineForOtherAgent(t *testing.T) { 
 		onlyLocalCandidate := func(t *testing.T, agent *Agent) Candidate {
 			t.Helper()
 
-			candidates, err := agent.GetLocalCandidates()
+			var candidates []Candidate
+			candidates, err = agent.GetLocalCandidates()
 			require.NoError(t, err)
 			require.Len(t, candidates, 1)
 

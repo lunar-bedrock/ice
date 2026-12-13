@@ -5,23 +5,30 @@ package ice
 
 import (
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/logging"
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 )
 
 type pairCandidateSelector interface {
 	Start()
 	ContactCandidates()
+	PendingNomination() *atomic.Pointer[pendingNomination]
 	PingCandidate(local, remote Candidate)
 	HandleSuccessResponse(m *stun.Message, local, remote Candidate, remoteAddr netip.AddrPort)
 	HandleBindingRequest(m *stun.Message, local, remote Candidate)
 }
 
+type pendingNomination struct {
+	local, remote Candidate
+}
+
 // responseSymmetric implements the transport-address check in RFC 8445 §7.2.5.2.1.
 func responseSymmetric(pendingRequest *bindingRequest, local Candidate, remoteAddr netip.AddrPort) bool {
 	return pendingRequest.networkType == local.NetworkType() &&
+		addrPortEqual(pendingRequest.source, local.addrPort()) &&
 		addrPortEqual(pendingRequest.destination, remoteAddr)
 }
 
@@ -30,11 +37,19 @@ type controllingSelector struct {
 	agent         *Agent
 	nominatedPair *CandidatePair
 	log           logging.LeveledLogger
+
+	pendingNomination atomic.Pointer[pendingNomination]
+	lastNomination    *uint32 // Highest nomination value applied from a success response.
 }
 
 func (s *controllingSelector) Start() {
 	s.startTime = time.Now()
 	s.nominatedPair = nil
+	s.lastNomination = nil
+}
+
+func (s *controllingSelector) PendingNomination() *atomic.Pointer[pendingNomination] {
+	return &s.pendingNomination
 }
 
 func (s *controllingSelector) isNominatable(c Candidate) bool {
@@ -98,6 +113,7 @@ func (s *controllingSelector) nominatePair(pair *CandidatePair) {
 		AttrControlling(s.agent.tieBreaker),
 		PriorityAttr(pair.Local.prflxPriority()),
 	}
+	attributes = s.agent.appendPiggybackAttributes(attributes)
 	attributes = append(attributes,
 		stun.NewShortTermIntegrity(s.agent.remotePwd),
 		stun.Fingerprint)
@@ -163,26 +179,16 @@ func (a *Agent) handleBindingRequestWithCustomHandler(
 }
 
 func (s *controllingSelector) HandleSuccessResponse(
-	m *stun.Message, local, remote Candidate, remoteAddr netip.AddrPort,
+	message *stun.Message, local, remote Candidate, remoteAddr netip.AddrPort,
 ) {
-	ok, pendingRequest, rtt := s.agent.handleInboundBindingSuccess(m.TransactionID)
+	ok, pendingRequest, rtt := s.agent.handleInboundBindingResponse(message.TransactionID, local, remoteAddr)
 	if !ok {
-		s.log.Warnf("Discard success response from (%s), unknown TransactionID 0x%x", remote, m.TransactionID)
+		s.log.Warnf("Discard success response from (%s), unmatched TransactionID 0x%x", remote, message.TransactionID)
 
 		return
 	}
 
-	// Assert that NAT is not symmetric
-	// https://tools.ietf.org/html/rfc8445#section-7.2.5.2.1
-	if !responseSymmetric(pendingRequest, local, remoteAddr) {
-		s.log.Debugf(
-			"Discard message: transaction source and destination does not match expected(%s), actual(%s)",
-			pendingRequest.destination,
-			remote,
-		)
-
-		return
-	}
+	s.agent.reportPiggybackingFromMessage(message, remote)
 
 	s.log.Tracef("Inbound STUN (SuccessResponse) from %s to %s", remote, local)
 	pair := s.agent.findPair(local, remote)
@@ -201,12 +207,15 @@ func (s *controllingSelector) HandleSuccessResponse(
 	if pendingRequest.isUseCandidate {
 		selectedPair := s.agent.getSelectedPair()
 
-		// If this is a renomination request (has nomination value), always update the selected pair
+		// Apply a renomination only if its value is newer than the last applied response.
 		// If it's a standard nomination (no value), only set if no pair is selected yet
 		if pendingRequest.nominationValue != nil {
-			s.log.Infof("Renomination success response received for pair %s (nomination value: %d), switching to this pair",
-				pair, *pendingRequest.nominationValue)
-			s.agent.setSelectedPair(pair)
+			if s.lastNomination == nil || *pendingRequest.nominationValue > *s.lastNomination {
+				s.lastNomination = pendingRequest.nominationValue
+				s.log.Infof("Renomination success response received for pair %s (nomination value: %d), switching to this pair",
+					pair, *pendingRequest.nominationValue)
+				s.agent.setSelectedPair(pair)
+			}
 		} else if selectedPair == nil {
 			s.agent.setSelectedPair(pair)
 		}
@@ -223,6 +232,7 @@ func (s *controllingSelector) PingCandidate(local, remote Candidate) {
 		AttrControlling(s.agent.tieBreaker),
 		PriorityAttr(local.prflxPriority()),
 	}
+	attributes = s.agent.appendPiggybackAttributes(attributes)
 	attributes = append(attributes,
 		stun.NewShortTermIntegrity(s.agent.remotePwd),
 		stun.Fingerprint)
@@ -309,6 +319,10 @@ func (s *controlledSelector) Start() {
 	s.lastNomination = nil
 }
 
+func (s *controlledSelector) PendingNomination() *atomic.Pointer[pendingNomination] {
+	return nil
+}
+
 // shouldAcceptNomination checks if a nomination should be accepted based on renomination rules.
 func (s *controlledSelector) shouldAcceptNomination(nominationValue *uint32) bool {
 	// If no nomination value, accept normally (standard ICE nomination)
@@ -375,6 +389,7 @@ func (s *controlledSelector) PingCandidate(local, remote Candidate) {
 		AttrControlled(s.agent.tieBreaker),
 		PriorityAttr(local.prflxPriority()),
 	}
+	attributes = s.agent.appendPiggybackAttributes(attributes)
 	attributes = append(attributes,
 		stun.NewShortTermIntegrity(s.agent.remotePwd),
 		stun.Fingerprint)
@@ -390,7 +405,7 @@ func (s *controlledSelector) PingCandidate(local, remote Candidate) {
 }
 
 func (s *controlledSelector) HandleSuccessResponse(
-	m *stun.Message, local, remote Candidate, remoteAddr netip.AddrPort,
+	message *stun.Message, local, remote Candidate, remoteAddr netip.AddrPort,
 ) {
 	//nolint:godox
 	// TODO according to the standard we should specifically answer a failed nomination:
@@ -400,21 +415,9 @@ func (s *controlledSelector) HandleSuccessResponse(
 	// request with an appropriate error code response (e.g., 400)
 	// [RFC5389].
 
-	ok, pendingRequest, rtt := s.agent.handleInboundBindingSuccess(m.TransactionID)
+	ok, _, rtt := s.agent.handleInboundBindingResponse(message.TransactionID, local, remoteAddr)
 	if !ok {
-		s.log.Warnf("Discard message from (%s), unknown TransactionID 0x%x", remote, m.TransactionID)
-
-		return
-	}
-
-	// Assert that NAT is not symmetric
-	// https://tools.ietf.org/html/rfc8445#section-7.2.5.2.1
-	if !responseSymmetric(pendingRequest, local, remoteAddr) {
-		s.log.Debugf(
-			"Discard message: transaction source and destination does not match expected(%s), actual(%s)",
-			pendingRequest.destination,
-			remote,
-		)
+		s.log.Warnf("Discard message from (%s), unmatched TransactionID 0x%x", remote, message.TransactionID)
 
 		return
 	}
@@ -442,6 +445,8 @@ func (s *controlledSelector) HandleSuccessResponse(
 	}
 
 	pair.UpdateRoundTripTime(rtt)
+
+	s.agent.reportPiggybackingFromMessage(message, remote)
 }
 
 func (s *controlledSelector) HandleBindingRequest(message *stun.Message, local, remote Candidate) { //nolint:cyclop

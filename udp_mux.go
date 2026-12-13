@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/pion/logging"
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 	"github.com/pion/transport/v5"
 	"github.com/pion/transport/v5/stdnet"
 )
@@ -32,7 +32,8 @@ type UDPMux interface {
 
 // UDPMuxDefault is an implementation of the interface.
 type UDPMuxDefault struct {
-	params UDPMuxParams
+	params        UDPMuxParams
+	udpConnString string
 
 	closedChan chan struct{}
 	closeOnce  sync.Once
@@ -80,8 +81,7 @@ type UDPMuxParams struct {
 	// UDPConn may implement AddrPortReaderWriter to opt in to
 	// allocation-free address handling. *net.UDPConn will be
 	// automatically adapted to implement AddrPortReaderWriter.
-	UDPConn       net.PacketConn
-	UDPConnString string
+	UDPConn net.PacketConn
 
 	// Required for gathering local addresses
 	// in case a un UDPConn is passed which does not
@@ -94,11 +94,15 @@ type UDPMuxParams struct {
 }
 
 // NewUDPMuxDefault creates an implementation of UDPMux.
-func NewUDPMuxDefault(params UDPMuxParams) *UDPMuxDefault {
+func NewUDPMuxDefault(params UDPMuxParams) (*UDPMuxDefault, error) {
+	if params.UDPConn == nil {
+		return nil, errNilUDPMuxParamsUDPConn
+	}
+
 	mux := newUDPMuxDefault(params)
 	go mux.connWorker()
 
-	return mux
+	return mux, nil
 }
 
 func newUDPMuxDefault(params UDPMuxParams) *UDPMuxDefault {
@@ -122,11 +126,11 @@ func newUDPMuxDefault(params UDPMuxParams) *UDPMuxDefault {
 			}
 		}
 	}
-	params.UDPConnString = params.UDPConn.LocalAddr().String()
 
 	mux := &UDPMuxDefault{
 		addressMap:      map[netip.AddrPort]*udpMuxedConn{},
 		params:          params,
+		udpConnString:   params.UDPConn.LocalAddr().String(),
 		connsIPv4:       make(map[string]*udpMuxedConn),
 		connsIPv6:       make(map[string]*udpMuxedConn),
 		closedChan:      make(chan struct{}, 1),
@@ -198,7 +202,7 @@ func (m *UDPMuxDefault) GetListenAddresses() []net.Addr {
 // the connection's Close method should be called for each GetConn call to avoid leaks.
 func (m *UDPMuxDefault) GetConn(ufrag string, addr net.Addr) (net.PacketConn, error) {
 	// don't check addr for mux using unspecified address
-	if !m.isUnspecified && m.params.UDPConnString != addr.String() {
+	if !m.isUnspecified && m.udpConnString != addr.String() {
 		return nil, errInvalidAddress
 	}
 

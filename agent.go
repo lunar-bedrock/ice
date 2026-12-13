@@ -18,16 +18,16 @@ import (
 	"sync/atomic"
 	"time"
 
-	stunx "github.com/pion/ice/v4/internal/stun"
-	"github.com/pion/ice/v4/internal/taskloop"
+	stunx "github.com/pion/ice/v5/internal/stun"
+	"github.com/pion/ice/v5/internal/taskloop"
 	"github.com/pion/logging"
 	"github.com/pion/mdns/v2"
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 	"github.com/pion/transport/v5"
 	"github.com/pion/transport/v5/packetio"
 	"github.com/pion/transport/v5/stdnet"
 	"github.com/pion/transport/v5/vnet"
-	"github.com/pion/turn/v5"
+	"github.com/pion/turn/v6"
 	"golang.org/x/net/proxy"
 )
 
@@ -35,6 +35,7 @@ type bindingRequest struct {
 	timestamp       time.Time
 	transactionID   [stun.TransactionIDSize]byte
 	destination     netip.AddrPort
+	source          netip.AddrPort
 	networkType     NetworkType // Transport the request was sent over; destination alone omits it.
 	isControlling   bool        // Role advertised in this request.
 	isUseCandidate  bool
@@ -47,10 +48,6 @@ type Agent struct {
 
 	startedCandidatesMu sync.Mutex
 	startedCandidates   map[*candidateBase]struct{}
-
-	// constructed is set to true after the agent is fully initialized.
-	// Options can check this flag to reject updates that are only valid during construction.
-	constructed bool
 
 	onConnectionStateChangeHdlr       atomic.Value // func(ConnectionState)
 	onSelectedCandidatePairChangeHdlr atomic.Value // func(Candidate, Candidate)
@@ -69,9 +66,10 @@ type Agent struct {
 	gatheringState   GatheringState
 	gatherGeneration uint64
 
-	mDNSMode MulticastDNSMode
-	mDNSName string
-	mDNSConn *mdns.Conn
+	mDNSMode    MulticastDNSMode
+	mDNSName    string
+	mDNSConn    *mdns.Conn
+	mDNSNetwork multicastDNSNetwork
 
 	muHaveStarted sync.Mutex
 	startedCh     <-chan struct{}
@@ -80,19 +78,18 @@ type Agent struct {
 
 	maxBindingRequests uint16
 
-	hostAcceptanceMinWait  time.Duration
-	srflxAcceptanceMinWait time.Duration
-	prflxAcceptanceMinWait time.Duration
-	relayAcceptanceMinWait time.Duration
-	stunGatherTimeout      time.Duration
+	hostAcceptanceMinWait          time.Duration
+	srflxAcceptanceMinWait         time.Duration
+	prflxAcceptanceMinWait         time.Duration
+	relayAcceptanceMinWait         time.Duration
+	relayAcceptanceMinWaitExplicit bool
+	stunGatherTimeout              time.Duration
 
 	tcpPriorityOffset uint16
 	disableActiveTCP  bool
 
 	portMin uint16
 	portMax uint16
-
-	candidateTypes []CandidateType
 
 	// How long the selected pair can receive no traffic before the ICE Agent
 	// goes to disconnected.
@@ -104,7 +101,7 @@ type Agent struct {
 	failedTimeout time.Duration
 
 	// How often should we send keepalive packets?
-	// 0 means never
+	// 0 disables extra keepalives, but not consent freshness checks.
 	keepaliveInterval time.Duration
 
 	// How often should we run our internal taskLoop to check for state changes when connecting
@@ -118,7 +115,7 @@ type Agent struct {
 	remotePwd                 string
 	remoteLite                bool
 	remoteCandidates          map[NetworkType][]Candidate
-	remoteCandidateGeneration uint64
+	remoteCandidateGeneration atomic.Uint64
 
 	checklist  []*CandidatePair
 	nextPairID uint64
@@ -129,10 +126,8 @@ type Agent struct {
 
 	selectedPair atomic.Value // *CandidatePair
 
-	urls                   []*stun.URI
-	networkTypes           []NetworkType
-	turnTransportProtocols []NetworkType
-	addressRewriteRules    []AddressRewriteRule
+	networkTypes        []NetworkType
+	addressRewriteRules []AddressRewriteRule
 
 	buf *packetio.Buffer
 
@@ -149,9 +144,9 @@ type Agent struct {
 	gatherCandidateCancel func()
 	gatherCandidateDone   chan struct{}
 
-	connectionStateNotifier       *handlerNotifier
-	candidateNotifier             *handlerNotifier
-	selectedCandidatePairNotifier *handlerNotifier
+	connectionStateNotifier       *handlerNotifier[ConnectionState]
+	candidateNotifier             *handlerNotifier[Candidate]
+	selectedCandidatePairNotifier *handlerNotifier[*CandidatePair]
 
 	loggerFactory logging.LoggerFactory
 	log           logging.LeveledLogger
@@ -162,13 +157,14 @@ type Agent struct {
 	udpMuxSrflx UniversalUDPMux
 
 	interfaceFilter func(string) (keep bool)
-	ipFilter        func(net.IP) (keep bool)
+	ipFilter        func(IPFilterInfo) (keep bool)
 	remoteIPFilter  func(net.IP) (keep bool)
 	includeLoopback bool
 
 	insecureSkipVerify bool
 
 	proxyDialer proxy.Dialer
+	lookupNetIP func(context.Context, string, string) ([]netip.Addr, error)
 
 	enableUseCandidateCheckPriority bool
 
@@ -177,295 +173,83 @@ type Agent struct {
 	nominationValueGenerator func() uint32
 	nominationAttribute      stun.AttrType
 
-	// Continual gathering support
-	continualGatheringPolicy ContinualGatheringPolicy
-	networkMonitorInterval   time.Duration
-	lastKnownInterfaces      map[string]netip.Addr // map[iface+ip] for deduplication
-
 	// Automatic renomination
 	automaticRenomination bool
 	renominationInterval  time.Duration
 	lastRenominationTime  time.Time
 
 	turnClientFactory func(*turn.ClientConfig) (turnClient, error)
+
+	piggyback piggybackingController
 }
 
 // NewAgent creates a new Agent.
 //
-// Deprecated: use NewAgentWithOptions instead.
-func NewAgent(config *AgentConfig) (*Agent, error) {
-	return newAgentFromConfig(config)
-}
-
-// NewAgentWithOptions creates a new Agent with options only.
-func NewAgentWithOptions(opts ...AgentOption) (*Agent, error) {
-	return newAgentFromConfig(&AgentConfig{}, opts...)
-}
-
-func newAgentFromConfig(config *AgentConfig, opts ...AgentOption) (*Agent, error) {
-	if config == nil {
-		config = &AgentConfig{}
-	}
-
-	agent, err := createAgentBase(config)
+//nolint:gocognit,cyclop
+func NewAgent(opts ...AgentOption) (*Agent, error) {
+	mDNSName, err := generateMulticastDNSName()
 	if err != nil {
 		return nil, err
 	}
-
-	agent.localUfrag = config.LocalUfrag
-	agent.localPwd = config.LocalPwd
-	if config.NAT1To1IPs != nil {
-		if err := validateLegacyNAT1To1IPs(config.NAT1To1IPs); err != nil {
-			return nil, err
-		}
-
-		typ := CandidateTypeHost
-		if config.NAT1To1IPCandidateType != CandidateTypeUnspecified {
-			typ = config.NAT1To1IPCandidateType
-		}
-
-		agent.addressRewriteRules = legacyNAT1To1Rules(config.NAT1To1IPs, typ)
-	}
-
-	return newAgentWithConfig(agent, opts...)
-}
-
-func validateLegacyNAT1To1IPs(ips []string) error {
-	var hasIPv4CatchAll, hasIPv6CatchAll bool
-
-	for _, mapping := range ips {
-		trimmed := strings.TrimSpace(mapping)
-		var err error
-		hasIPv4CatchAll, hasIPv6CatchAll, err = validateLegacyNAT1To1Entry(trimmed, hasIPv4CatchAll, hasIPv6CatchAll)
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-func validateLegacyNAT1To1Entry(mapping string, hasIPv4CatchAll, hasIPv6CatchAll bool) (bool, bool, error) {
-	if mapping == "" {
-		return hasIPv4CatchAll, hasIPv6CatchAll, nil
-	}
-
-	parts := strings.Split(mapping, "/")
-	if len(parts) == 0 || len(parts) > 2 {
-		return hasIPv4CatchAll, hasIPv6CatchAll, ErrInvalidNAT1To1IPMapping
-	}
-
-	_, isIPv4, err := validateIPString(parts[0])
-	if err != nil {
-		return hasIPv4CatchAll, hasIPv6CatchAll, err
-	}
-
-	if len(parts) == 2 {
-		if _, _, err := validateIPString(strings.TrimSpace(parts[1])); err != nil {
-			return hasIPv4CatchAll, hasIPv6CatchAll, err
-		}
-
-		return hasIPv4CatchAll, hasIPv6CatchAll, nil
-	}
-
-	if isIPv4 {
-		if hasIPv4CatchAll {
-			return hasIPv4CatchAll, hasIPv6CatchAll, ErrInvalidNAT1To1IPMapping
-		}
-
-		return true, hasIPv6CatchAll, nil
-	}
-
-	if hasIPv6CatchAll {
-		return hasIPv4CatchAll, hasIPv6CatchAll, ErrInvalidNAT1To1IPMapping
-	}
-
-	return hasIPv4CatchAll, true, nil
-}
-
-func legacyNAT1To1Rules(ips []string, candidateType CandidateType) []AddressRewriteRule {
-	var rules []AddressRewriteRule
-
-	for _, mapping := range ips {
-		trimmed := strings.TrimSpace(mapping)
-		if trimmed == "" {
-			continue
-		}
-
-		parts := strings.Split(trimmed, "/")
-		rule := AddressRewriteRule{
-			External:        []string{strings.TrimSpace(parts[0])},
-			AsCandidateType: candidateType,
-		}
-		if len(parts) == 2 {
-			rule.Local = strings.TrimSpace(parts[1])
-		}
-		rules = append(rules, rule)
-	}
-
-	return rules
-}
-
-func createAgentBase(config *AgentConfig) (*Agent, error) {
-	if config.PortMax < config.PortMin {
-		return nil, ErrPort
-	}
-
-	normalizedNetworkTypes, err := sanitizeTransportNetworkTypes(config.NetworkTypes)
-	if err != nil {
-		return nil, err
-	}
-
-	normalizedTURNTransportProtocols, err := sanitizeTransportNetworkTypes(config.turnTransportProtocols)
-	if err != nil {
-		return nil, err
-	}
-
-	mDNSName, mDNSMode, err := setupMDNSConfig(config)
-	if err != nil {
-		return nil, err
-	}
-
-	loggerFactory := config.LoggerFactory
-	if loggerFactory == nil {
-		loggerFactory = logging.NewDefaultLoggerFactory()
-	}
+	loggerFactory := logging.NewDefaultLoggerFactory()
 	log := loggerFactory.NewLogger("ice")
-
 	startedCtx, startedFn := context.WithCancel(context.Background())
 
 	agent := &Agent{
-		tieBreaker:                      globalMathRandomGenerator.Uint64(),
-		lite:                            config.Lite,
-		gatheringState:                  GatheringStateNew,
-		connectionState:                 ConnectionStateNew,
-		startedCandidates:               make(map[*candidateBase]struct{}),
-		localCandidates:                 make(map[NetworkType][]Candidate),
-		remoteCandidates:                make(map[NetworkType][]Candidate),
-		pairsByID:                       make(map[uint64]*CandidatePair),
-		urls:                            config.Urls,
-		networkTypes:                    normalizedNetworkTypes,
-		turnTransportProtocols:          normalizedTURNTransportProtocols,
-		onConnected:                     make(chan struct{}),
-		buf:                             packetio.NewBuffer(),
-		startedCh:                       startedCtx.Done(),
-		startedFn:                       startedFn,
-		portMin:                         config.PortMin,
-		portMax:                         config.PortMax,
-		loggerFactory:                   loggerFactory,
-		log:                             log,
-		net:                             config.Net,
-		proxyDialer:                     config.ProxyDialer,
-		tcpMux:                          config.TCPMux,
-		udpMux:                          config.UDPMux,
-		udpMuxSrflx:                     config.UDPMuxSrflx,
-		mDNSMode:                        mDNSMode,
-		mDNSName:                        mDNSName,
-		gatherCandidateCancel:           func() {},
-		forceCandidateContact:           make(chan bool, 1),
-		interfaceFilter:                 config.InterfaceFilter,
-		ipFilter:                        config.IPFilter,
-		remoteIPFilter:                  config.RemoteIPFilter,
-		insecureSkipVerify:              config.InsecureSkipVerify,
-		includeLoopback:                 config.IncludeLoopback,
-		disableActiveTCP:                config.DisableActiveTCP,
-		userBindingRequestHandler:       config.BindingRequestHandler,
-		enableUseCandidateCheckPriority: config.EnableUseCandidateCheckPriority,
-		enableRenomination:              false,
-		nominationValueGenerator:        nil,
-		nominationAttribute:             DefaultNominationAttribute,
-		continualGatheringPolicy:        GatherOnce, // Default to GatherOnce
-		networkMonitorInterval:          2 * time.Second,
-		lastKnownInterfaces:             make(map[string]netip.Addr),
-		automaticRenomination:           false,
-		renominationInterval:            3 * time.Second, // Default matching libwebrtc
-		turnClientFactory:               defaultTurnClient,
+		mDNSMode:               MulticastDNSModeQueryOnly,
+		mDNSName:               mDNSName,
+		maxBindingRequests:     defaultMaxBindingRequests,
+		hostAcceptanceMinWait:  defaultHostAcceptanceMinWait,
+		srflxAcceptanceMinWait: defaultSrflxAcceptanceMinWait,
+		prflxAcceptanceMinWait: defaultPrflxAcceptanceMinWait,
+		relayAcceptanceMinWait: defaultRelayAcceptanceMinWait,
+		stunGatherTimeout:      defaultSTUNGatherTimeout,
+		tcpPriorityOffset:      defaultTCPPriorityOffset,
+		disconnectedTimeout:    defaultDisconnectedTimeout,
+		failedTimeout:          defaultFailedTimeout,
+		keepaliveInterval:      defaultKeepaliveInterval,
+		checkInterval:          defaultCheckInterval,
+		tieBreaker:             globalMathRandomGenerator.Uint64(),
+		gatheringState:         GatheringStateNew,
+		connectionState:        ConnectionStateNew,
+		startedCandidates:      make(map[*candidateBase]struct{}),
+		localCandidates:        make(map[NetworkType][]Candidate),
+		remoteCandidates:       make(map[NetworkType][]Candidate),
+		pairsByID:              make(map[uint64]*CandidatePair),
+		onConnected:            make(chan struct{}),
+		buf:                    packetio.NewBuffer(),
+		startedCh:              startedCtx.Done(),
+		startedFn:              startedFn,
+		loggerFactory:          loggerFactory,
+		log:                    log,
+		gatherCandidateCancel:  func() {},
+		forceCandidateContact:  make(chan bool, 1),
+		nominationAttribute:    DefaultNominationAttribute,
+		renominationInterval:   3 * time.Second, // Default matching libwebrtc
+		turnClientFactory:      defaultTurnClient,
+		lookupNetIP:            net.DefaultResolver.LookupNetIP,
 	}
-
-	config.initWithDefaults(agent)
-
-	return agent, nil
-}
-
-func applyAddressRewriteMapping(agent *Agent) error {
-	mapper, err := newAddressRewriteMapper(agent.addressRewriteRules)
-	if err != nil {
-		return err
-	}
-
-	agent.addressRewriteMapper = mapper
-	if agent.addressRewriteMapper == nil {
-		return nil
-	}
-
-	if agent.addressRewriteMapper.hasCandidateType(CandidateTypeHost) {
-		// for mDNS QueryAndGather we never advertise rewritten host IPs to avoid
-		// leaking local addresses, this matches the legacy NAT1:1 behavior.
-		if agent.mDNSMode == MulticastDNSModeQueryAndGather {
-			return ErrMulticastDNSWithNAT1To1IPMapping
-		}
-		// surface misconfiguration when host candidates are disabled but a host
-		// rewrite rule was provided.
-		if !containsCandidateType(CandidateTypeHost, agent.candidateTypes) {
-			return ErrIneffectiveNAT1To1IPMappingHost
-		}
-	}
-
-	if agent.addressRewriteMapper.hasCandidateType(CandidateTypeServerReflexive) {
-		// surface misconfiguration when srflx candidates are disabled but a srflx
-		// rewrite rule was provided.
-		if !containsCandidateType(CandidateTypeServerReflexive, agent.candidateTypes) {
-			return ErrIneffectiveNAT1To1IPMappingSrflx
-		}
-	}
-
-	return nil
-}
-
-// setupMDNSConfig validates and returns mDNS configuration.
-func setupMDNSConfig(config *AgentConfig) (string, MulticastDNSMode, error) {
-	mDNSName := config.MulticastDNSHostName
-	if mDNSName == "" {
-		var err error
-		if mDNSName, err = generateMulticastDNSName(); err != nil {
-			return "", 0, err
-		}
-	}
-
-	if !strings.HasSuffix(mDNSName, ".local") || len(strings.Split(mDNSName, ".")) != 2 {
-		return "", 0, ErrInvalidMulticastDNSHostName
-	}
-
-	mDNSMode := config.MulticastDNSMode
-	if mDNSMode == 0 {
-		mDNSMode = MulticastDNSModeQueryOnly
-	}
-
-	return mDNSName, mDNSMode, nil
-}
-
-// newAgentWithConfig finalizes a pre-configured agent with optional overrides.
-//
-//nolint:gocognit,cyclop
-func newAgentWithConfig(agent *Agent, opts ...AgentOption) (*Agent, error) {
-	var err error
 
 	for _, opt := range opts {
-		if err = opt(agent); err != nil {
+		if opt == nil {
+			continue
+		}
+
+		if err = opt.applyAgent(agent); err != nil {
 			return nil, err
 		}
 	}
 
 	agent.applyICELiteDisconnectedTimeoutDefault()
 
-	agent.connectionStateNotifier = &handlerNotifier{
-		connectionStateFunc: agent.onConnectionStateChange,
-		done:                make(chan struct{}),
+	agent.connectionStateNotifier = &handlerNotifier[ConnectionState]{
+		handler: agent.onConnectionStateChange,
+		done:    make(chan struct{}),
 	}
-	agent.candidateNotifier = &handlerNotifier{candidateFunc: agent.onCandidate, done: make(chan struct{})}
-	agent.selectedCandidatePairNotifier = &handlerNotifier{
-		candidatePairFunc: agent.onSelectedCandidatePairChange,
-		done:              make(chan struct{}),
+	agent.candidateNotifier = &handlerNotifier[Candidate]{handler: agent.onCandidate, done: make(chan struct{})}
+	agent.selectedCandidatePairNotifier = &handlerNotifier[*CandidatePair]{
+		handler: agent.onSelectedCandidatePairChange,
+		done:    make(chan struct{}),
 	}
 
 	if agent.net == nil {
@@ -480,58 +264,26 @@ func newAgentWithConfig(agent *Agent, opts ...AgentOption) (*Agent, error) {
 		}
 	}
 
-	localIfcs, _, err := localInterfaces(
-		agent.net,
-		agent.interfaceFilter,
-		agent.ipFilter,
-		agent.networkTypes,
-		agent.includeLoopback,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("error getting local interfaces: %w", err)
-	}
-
-	mDNSLocalAddress := mDNSLocalAddressFromTCPMux(agent.tcpMux, agent.networkTypes)
-
-	// Opportunistic mDNS: If we can't open the connection, that's ok: we
-	// can continue without it.
-	if agent.mDNSConn, agent.mDNSMode, err = createMulticastDNS(
-		agent.net,
-		agent.networkTypes,
-		localIfcs,
-		agent.includeLoopback,
-		mDNSLocalAddress,
-		agent.mDNSMode,
-		agent.mDNSName,
-		agent.log,
-		agent.loggerFactory,
-	); err != nil {
-		agent.log.Warnf("Failed to initialize mDNS %s: %v", agent.mDNSName, err)
-	}
-
 	// Make sure the buffer doesn't grow indefinitely.
 	// NOTE: We actually won't get anywhere close to this limit.
 	// SRTP will constantly read from the endpoint and drop packets if it's full.
 	agent.buf.SetLimitSize(maxBufferSize)
 
-	if agent.lite && (len(agent.candidateTypes) != 1 || agent.candidateTypes[0] != CandidateTypeHost) {
-		agent.closeMulticastConn()
-
-		return nil, ErrLiteUsingNonHostCandidates
-	}
-
-	if len(agent.urls) > 0 &&
-		!containsCandidateType(CandidateTypeServerReflexive, agent.candidateTypes) &&
-		!containsCandidateType(CandidateTypeRelay, agent.candidateTypes) {
-		agent.closeMulticastConn()
-
-		return nil, ErrUselessUrlsProvided
-	}
-
 	if err = applyAddressRewriteMapping(agent); err != nil {
 		agent.closeMulticastConn()
 
 		return nil, err
+	}
+
+	if agent.mDNSMode != MulticastDNSModeDisabled {
+		networkTypes := configuredNetworkTypes(nil)
+		interfaces, localAddrs, interfaceErr := localInterfaces(
+			agent.net, agent.interfaceFilter, agent.hostIPFilter(), networkTypes, agent.includeLoopback,
+		)
+		if interfaceErr != nil {
+			return nil, fmt.Errorf("error getting local interfaces: %w", interfaceErr)
+		}
+		agent.updateMulticastDNS(networkTypes, interfaces, localAddrs)
 	}
 
 	agent.loop = taskloop.New(func() {
@@ -552,17 +304,31 @@ func newAgentWithConfig(agent *Agent, opts ...AgentOption) (*Agent, error) {
 		agent.updateConnectionState(ConnectionStateClosed)
 	})
 
-	// Restart is also used to initialize the agent for the first time
-	if err := agent.Restart(agent.localUfrag, agent.localPwd); err != nil {
-		agent.closeMulticastConn()
-		_ = agent.Close()
-
-		return nil, err
-	}
-
-	agent.constructed = true
+	agent.setSelector()
 
 	return agent, nil
+}
+
+func applyAddressRewriteMapping(agent *Agent) error {
+	mapper, err := newAddressRewriteMapper(agent.addressRewriteRules)
+	if err != nil {
+		return err
+	}
+
+	agent.addressRewriteMapper = mapper
+	if agent.addressRewriteMapper == nil {
+		return nil
+	}
+
+	if agent.addressRewriteMapper.hasCandidateType(CandidateTypeHost) {
+		// for mDNS QueryAndGather we never advertise rewritten host IPs to avoid
+		// leaking local addresses.
+		if agent.mDNSMode == MulticastDNSModeQueryAndGather {
+			return ErrMulticastDNSWithAddressRewrite
+		}
+	}
+
+	return nil
 }
 
 func (a *Agent) applyICELiteDisconnectedTimeoutDefault() {
@@ -664,11 +430,13 @@ func (a *Agent) connectivityChecks() { //nolint:cyclop
 	lastConnectionState := ConnectionState(0)
 	checkingDuration := time.Time{}
 	checkingTimeout := a.initialCheckingTimeout()
+	consentDeadline := time.Time{}
 
 	contact := func() {
 		if err := a.loop.Run(a.loop, func(_ context.Context) {
 			defer func() {
 				lastConnectionState = a.connectionState
+				consentDeadline = a.nextConsentDeadline()
 			}()
 
 			switch a.connectionState {
@@ -691,6 +459,9 @@ func (a *Agent) connectivityChecks() { //nolint:cyclop
 			default:
 			}
 
+			if err := a.renominateCandidate(a.getSelector().PendingNomination()); err != nil {
+				a.log.Errorf("Failed to renominate candidate pair: %v", err)
+			}
 			a.getSelector().ContactCandidates()
 		}); err != nil {
 			a.log.Warnf("Failed to start connectivity checks: %v", err)
@@ -701,11 +472,12 @@ func (a *Agent) connectivityChecks() { //nolint:cyclop
 	timer.Stop()
 
 	for {
+		// Consent checks continue at the default cadence even when keepalives are disabled.
 		interval := defaultKeepaliveInterval
 
 		updateInterval := func(x time.Duration) {
-			if x != 0 && (interval == 0 || interval > x) {
-				interval = x
+			if x != 0 {
+				interval = min(interval, x)
 			}
 		}
 
@@ -719,6 +491,10 @@ func (a *Agent) connectivityChecks() { //nolint:cyclop
 		// Ensure we run our task loop as quickly as the minimum of our various configured timeouts
 		updateInterval(a.disconnectedTimeout)
 		updateInterval(a.failedTimeout)
+
+		if !consentDeadline.IsZero() {
+			updateInterval(max(time.Until(consentDeadline), time.Millisecond))
+		}
 
 		timer.Reset(interval)
 
@@ -753,20 +529,40 @@ func (a *Agent) initialCheckingTimeout() time.Duration {
 }
 
 func (a *Agent) updateConnectionState(newState ConnectionState) {
-	if a.connectionState != newState {
+	switch newState {
+	case a.connectionState:
+		return
+	case ConnectionStateFailed:
 		// Connection has gone to failed, release all gathered candidates
-		if newState == ConnectionStateFailed {
-			a.removeUfragFromMux()
-			a.checklist = make([]*CandidatePair, 0)
-			a.pairsByID = make(map[uint64]*CandidatePair)
-			a.pendingBindingRequests = make([]bindingRequest, 0)
-			a.setSelectedPair(nil)
-			a.deleteAllCandidates()
-		}
+		a.removeUfragFromMux()
+		a.checklist = make([]*CandidatePair, 0)
+		a.pairsByID = make(map[uint64]*CandidatePair)
+		a.pendingBindingRequests = make([]bindingRequest, 0)
+		a.setSelectedPair(nil)
+		a.deleteAllCandidates()
+	case ConnectionStateConnected:
+		a.flushPiggyback()
+	default:
+	}
 
-		a.log.Infof("Setting new connection state: %s", newState)
-		a.connectionState = newState
-		a.connectionStateNotifier.EnqueueConnectionState(newState)
+	a.log.Infof("Setting new connection state: %s", newState)
+	a.connectionState = newState
+	a.connectionStateNotifier.Enqueue(newState)
+}
+
+// flushPiggyback sends any DTLS packets that were queued while piggybacking
+// turned out to be unsupported as plain DTLS over the selected pair once the
+// ICE connection is established.
+func (a *Agent) flushPiggyback() {
+	packets := a.piggyback.flushOnConnected()
+	pair := a.getSelectedPair()
+	if pair == nil {
+		return
+	}
+	for _, p := range packets {
+		if n, err := pair.Write(p.data); err == nil {
+			pair.UpdatePacketSent(n)
+		}
 	}
 }
 
@@ -777,6 +573,16 @@ func (a *Agent) setSelectedPair(pair *CandidatePair) {
 		a.log.Tracef("Unset selected candidate pair")
 
 		return
+	}
+
+	if pair.consentRevoked {
+		a.log.Debugf("Ignoring candidate pair selection because consent was revoked: %s", pair)
+
+		return
+	}
+
+	if pair.consentStartedAt.IsZero() {
+		pair.consentStartedAt = time.Now()
 	}
 
 	pair.nominated = true
@@ -790,7 +596,7 @@ func (a *Agent) setSelectedPair(pair *CandidatePair) {
 	a.updateConnectionState(ConnectionStateConnected)
 
 	// Notify when the selected candidate pair changes
-	a.selectedCandidatePairNotifier.EnqueueSelectedCandidatePair(pair)
+	a.selectedCandidatePairNotifier.Enqueue(pair)
 }
 
 func (a *Agent) pingAllCandidates() {
@@ -866,19 +672,71 @@ func (a *Agent) getBestAvailableCandidatePair() *CandidatePair {
 
 func (a *Agent) getBestValidCandidatePair() *CandidatePair {
 	var best *CandidatePair
-	for _, p := range a.checklist {
-		if p.state != CandidatePairStateSucceeded {
+	for _, pair := range a.checklist {
+		if pair.state != CandidatePairStateSucceeded {
+			continue
+		}
+		if a.consentExpired(pair) {
+			a.revokeConsent(pair)
+			if a.connectionState == ConnectionStateFailed {
+				return nil
+			}
+
 			continue
 		}
 
-		if best == nil {
-			best = p
-		} else if best.priority() < p.priority() {
-			best = p
+		if best == nil || best.priority() < pair.priority() {
+			best = pair
 		}
 	}
 
 	return best
+}
+
+func (a *Agent) getPairForWrite() (*CandidatePair, error) {
+	// Keep the selected path outside the closure to avoid per-packet allocations.
+	if selected := a.getSelectedPair(); selected != nil {
+		if a.consentExpired(selected) {
+			return nil, ErrNoCandidatePairs
+		}
+
+		return selected, nil
+	}
+
+	var pair *CandidatePair
+	if err := a.loop.Run(a.loop, func(context.Context) {
+		pair = a.getBestValidCandidatePair()
+	}); err != nil {
+		return nil, err
+	}
+	if pair == nil {
+		return nil, ErrNoCandidatePairs
+	}
+
+	return pair, nil
+}
+
+func (a *Agent) getPairByIDForWrite(pairID uint64) (*CandidatePair, error) {
+	var pair *CandidatePair
+	var lookupErr error
+	if err := a.loop.Run(a.loop, func(context.Context) {
+		pair = a.pairsByID[pairID]
+		if pair == nil {
+			lookupErr = ErrCandidatePairNotFound
+
+			return
+		}
+		if a.consentExpired(pair) {
+			a.revokeConsent(pair)
+		}
+		if pair.state != CandidatePairStateSucceeded {
+			lookupErr = ErrCandidatePairNotSucceeded
+		}
+	}); err != nil {
+		return nil, err
+	}
+
+	return pair, lookupErr
 }
 
 func (a *Agent) addPair(local, remote Candidate) *CandidatePair {
@@ -901,11 +759,44 @@ func (a *Agent) findPair(local, remote Candidate) *CandidatePair {
 	return nil
 }
 
+func (a *Agent) nextConsentDeadline() time.Time {
+	pair := a.getSelectedPair()
+	if pair == nil || a.lite {
+		return time.Time{}
+	}
+
+	return pair.lastConsentAt().Add(consentFreshnessTimeout)
+}
+
+func (a *Agent) consentExpired(pair *CandidatePair) bool {
+	lastConsent := pair.lastConsentAt()
+
+	return !a.lite && !lastConsent.IsZero() && time.Since(lastConsent) >= consentFreshnessTimeout
+}
+
+func (a *Agent) revokeConsent(pair *CandidatePair) {
+	pair.consentRevoked = true
+	pair.state = CandidatePairStateFailed
+	a.pendingBindingRequests = slices.DeleteFunc(a.pendingBindingRequests, func(request bindingRequest) bool {
+		return responseSymmetric(&request, pair.Local, pair.Remote.addrPort())
+	})
+	if pair == a.getSelectedPair() {
+		a.updateConnectionState(ConnectionStateFailed)
+	}
+}
+
 // validateSelectedPair checks if the selected pair is (still) valid
 // Note: the caller should hold the agent lock.
 func (a *Agent) validateSelectedPair() bool {
 	selectedPair := a.getSelectedPair()
 	if selectedPair == nil {
+		return false
+	}
+
+	if a.consentExpired(selectedPair) {
+		a.log.Warnf("Consent expired for selected pair after %v without valid response", consentFreshnessTimeout)
+		a.revokeConsent(selectedPair)
+
 		return false
 	}
 
@@ -945,8 +836,7 @@ func (a *Agent) connectionStateForDisconnection(
 	}
 }
 
-// checkKeepalive sends STUN Binding Indications to the selected pair
-// if no packet has been sent on that pair in the last keepaliveInterval
+// checkKeepalive sends a STUN Binding request to refresh consent on the selected pair.
 // Note: the caller should hold the agent lock.
 func (a *Agent) checkKeepalive() {
 	selectedPair := a.getSelectedPair()
@@ -954,11 +844,8 @@ func (a *Agent) checkKeepalive() {
 		return
 	}
 
-	if a.keepaliveInterval != 0 {
-		// We use binding request instead of indication to support refresh consent schemas
-		// see https://tools.ietf.org/html/rfc7675
-		a.getSelector().PingCandidate(selectedPair.Local, selectedPair.Remote)
-	}
+	// Consent must be renewed even when optional keepalives are disabled.
+	a.getSelector().PingCandidate(selectedPair.Local, selectedPair.Remote)
 }
 
 // AddRemoteCandidate adds a new remote candidate.
@@ -975,13 +862,33 @@ func (a *Agent) AddRemoteCandidate(cand Candidate) error {
 		return nil
 	}
 
-	// If we have a mDNS Candidate lets fully resolve it before adding it locally
 	if isMulticastDNSCandidate(cand) {
-		return a.addRemoteMulticastCandidate(cand)
+		if a.mDNSMode == MulticastDNSModeDisabled {
+			a.log.Warnf("Remote mDNS candidate added, but mDNS is disabled: (%s)", cand.Address())
+
+			return nil
+		}
+
+		hostCandidate, ok := cand.(*CandidateHost)
+		if !ok {
+			return ErrAddressParseFailed
+		}
+
+		go a.resolveAndAddMulticastCandidate(hostCandidate, a.remoteCandidateGeneration.Load())
+
+		return nil
+	} else if validateFQDN(cand.Address()) {
+		go a.resolveAndAddFQDNCandidate(cand, a.remoteCandidateGeneration.Load())
+
+		return nil
 	}
 
+	generation := a.remoteCandidateGeneration.Load()
 	go func() {
 		if err := a.loop.Run(a.loop, func(_ context.Context) {
+			if generation != a.remoteCandidateGeneration.Load() {
+				return
+			}
 			// nolint: contextcheck
 			a.addRemoteCandidate(cand)
 		}); err != nil {
@@ -1009,52 +916,25 @@ func isMulticastDNSCandidate(cand Candidate) bool {
 	return cand.Type() == CandidateTypeHost && strings.HasSuffix(cand.Address(), ".local")
 }
 
-func (a *Agent) addRemoteMulticastCandidate(cand Candidate) error {
-	if a.mDNSMode == MulticastDNSModeDisabled {
-		a.log.Warnf("Remote mDNS candidate added, but mDNS is disabled: (%s)", cand.Address())
-
-		return nil
+// https://datatracker.ietf.org/doc/html/draft-ietf-mmusic-mdns-ice-candidates#section-3.3.2
+func canPair(local, remote Candidate) bool {
+	if local.Type() == CandidateTypeRelay && isMulticastDNSCandidate(remote) {
+		return false
 	}
 
-	hostCandidate, ok := cand.(*CandidateHost)
-	if !ok {
-		return ErrAddressParseFailed
-	}
-
-	var generation uint64
-	if err := a.loop.Run(a.loop, func(_ context.Context) {
-		generation = a.remoteCandidateGeneration
-	}); err != nil {
-		return err
-	}
-	go a.resolveAndAddMulticastCandidate(hostCandidate, generation)
-
-	return nil
+	return local.canWriteTo(remote)
 }
 
-func (a *Agent) resolveAndAddMulticastCandidate(cand *CandidateHost, generation uint64) {
-	if a.mDNSConn == nil {
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(a.loop, a.mDNSQueryTimeout())
-	defer cancel()
-
-	_, src, err := a.mDNSConn.QueryAddr(ctx, cand.Address())
+func (a *Agent) addResolvedCandidate(cand Candidate, resolved netip.Addr, generation uint64) {
+	err := cand.setIPAddr(resolved)
 	if err != nil {
 		a.log.Warnf("Failed to discover mDNS candidate %s: %v", cand.Address(), err)
 
 		return
 	}
 
-	if err = cand.setIPAddr(src); err != nil {
-		a.log.Warnf("Failed to discover mDNS candidate %s: %v", cand.Address(), err)
-
-		return
-	}
-
 	if err = a.loop.Run(a.loop, func(_ context.Context) {
-		if generation != a.remoteCandidateGeneration {
+		if generation != a.remoteCandidateGeneration.Load() {
 			return
 		}
 
@@ -1062,8 +942,49 @@ func (a *Agent) resolveAndAddMulticastCandidate(cand *CandidateHost, generation 
 		a.addRemoteCandidate(cand)
 	}); err != nil {
 		a.log.Warnf("Failed to add mDNS candidate %s: %v", cand.Address(), err)
+	}
+}
+
+func (a *Agent) resolveAndAddFQDNCandidate(cand Candidate, generation uint64) {
+	resolved, err := a.lookupNetIP(a.loop, "ip4", cand.Address())
+	if err != nil || len(resolved) == 0 {
+		a.log.Warnf("Failed to resolve FQDN candidate %s: %v", cand.Address(), err)
 
 		return
+	}
+
+	a.addResolvedCandidate(cand, resolved[0], generation)
+}
+
+func (a *Agent) resolveAndAddMulticastCandidate(cand *CandidateHost, generation uint64) {
+	var conn *mdns.Conn
+	if err := a.loop.Run(a.loop, func(context.Context) { conn = a.mDNSConn }); err != nil || conn == nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(a.loop, a.mDNSQueryTimeout())
+	defer cancel()
+
+	for {
+		_, src, err := conn.QueryAddr(ctx, cand.Address())
+		if err == nil {
+			a.addResolvedCandidate(cand, src, generation)
+
+			return
+		}
+
+		// A gather may replace the connection while this query is in flight.
+		// retain the original query deadline.
+		var current *mdns.Conn
+		if loopErr := a.loop.Run(ctx, func(context.Context) { current = a.mDNSConn }); loopErr != nil {
+			return
+		}
+		if current == nil || current == conn || ctx.Err() != nil {
+			a.log.Warnf("Failed to discover mDNS candidate %s: %v", cand.Address(), err)
+
+			return
+		}
+		conn = current
 	}
 }
 
@@ -1086,7 +1007,7 @@ func (a *Agent) addRemotePassiveTCPCandidate(remoteCandidate Candidate) {
 	_, localIPs, err := localInterfaces(
 		a.net,
 		a.interfaceFilter,
-		a.ipFilter,
+		a.hostIPFilter(),
 		[]NetworkType{remoteCandidate.NetworkType()},
 		a.includeLoopback,
 	)
@@ -1120,12 +1041,15 @@ func (a *Agent) addRemotePassiveTCPCandidate(remoteCandidate Candidate) {
 			continue
 		}
 
+		// Active TCP candidates do not use mDNS hostnames, so keep link-local
+		// interface addresses local even when mDNS gathering is enabled.
 		localCandidate, err := NewCandidateHost(&CandidateHostConfig{
-			Network:   remoteCandidate.NetworkType().String(),
-			Address:   localIPs[i].addr.String(),
-			Port:      tcpAddr.Port,
-			Component: ComponentRTP,
-			TCPType:   TCPTypeActive,
+			Network:           remoteCandidate.NetworkType().String(),
+			Address:           localIPs[i].addr.String(),
+			Port:              tcpAddr.Port,
+			Component:         ComponentRTP,
+			Extensions:        []CandidateExtension{{"tcptype", TCPTypeActive.String()}},
+			IsLocationTracked: shouldFilterLocationTrackedIP(localIPs[i].addr),
 		})
 		if err != nil {
 			closeConnAndLog(conn, a.log, "Failed to create Active ICE-TCP Candidate: %v", err)
@@ -1133,15 +1057,9 @@ func (a *Agent) addRemotePassiveTCPCandidate(remoteCandidate Candidate) {
 			continue
 		}
 
-		localCandidate.start(a, conn, a.startedCh)
-		a.setUniqueLiteCandidatePriority(localCandidate)
-		a.localCandidates[localCandidate.NetworkType()] = append(
-			a.localCandidates[localCandidate.NetworkType()],
-			localCandidate,
-		)
-		a.candidateNotifier.EnqueueCandidate(localCandidate)
-
-		a.addPair(localCandidate, remoteCandidate)
+		if err := a.addCandidateOnLoop(localCandidate, conn, a.gatherGeneration, false); err != nil {
+			closeConnAndLog(conn, a.log, "Failed to add Active ICE-TCP Candidate: %v", err)
+		}
 	}
 }
 
@@ -1190,11 +1108,13 @@ func replacePairRemote(pair *CandidatePair, remote Candidate) *CandidatePair {
 	replacement.state = pair.state
 	replacement.nominated = pair.nominated
 	replacement.nominateOnBindingSuccess = pair.nominateOnBindingSuccess
+	replacement.consentRevoked = pair.consentRevoked
+	replacement.consentStartedAt = pair.consentStartedAt
 
 	atomic.StoreInt64(&replacement.currentRoundTripTime, atomic.LoadInt64(&pair.currentRoundTripTime))
 	atomic.StoreInt64(&replacement.totalRoundTripTime, atomic.LoadInt64(&pair.totalRoundTripTime))
-	atomic.StoreUint32(&replacement.packetsSent, atomic.LoadUint32(&pair.packetsSent))
-	atomic.StoreUint32(&replacement.packetsReceived, atomic.LoadUint32(&pair.packetsReceived))
+	atomic.StoreUint64(&replacement.packetsSent, atomic.LoadUint64(&pair.packetsSent))
+	atomic.StoreUint64(&replacement.packetsReceived, atomic.LoadUint64(&pair.packetsReceived))
 	atomic.StoreUint64(&replacement.bytesSent, atomic.LoadUint64(&pair.bytesSent))
 	atomic.StoreUint64(&replacement.bytesReceived, atomic.LoadUint64(&pair.bytesReceived))
 	atomic.StoreUint64(&replacement.requestsReceived, atomic.LoadUint64(&pair.requestsReceived))
@@ -1318,17 +1238,19 @@ func (a *Agent) addRemoteCandidate(cand Candidate) bool { //nolint:cyclop
 		}
 	}
 
+	// Register the remote first so each destination-bound active candidate
+	// created below pairs only with the passive remote it dials.
+	set = append(set, cand)
+	a.remoteCandidates[cand.NetworkType()] = set
+
 	if acceptRemotePassiveTCPCandidate {
 		a.addRemotePassiveTCPCandidate(cand)
 	}
 
-	set = append(set, cand)
-	a.remoteCandidates[cand.NetworkType()] = set
-
 	if cand.TCPType() != TCPTypePassive {
 		if localCandidates, ok := a.localCandidates[cand.NetworkType()]; ok {
 			for _, localCandidate := range localCandidates {
-				if a.findPair(localCandidate, cand) == nil {
+				if canPair(localCandidate, cand) && a.findPair(localCandidate, cand) == nil {
 					a.addPair(localCandidate, cand)
 				}
 			}
@@ -1340,11 +1262,13 @@ func (a *Agent) addRemoteCandidate(cand Candidate) bool { //nolint:cyclop
 	return true
 }
 
-// setUniqueLiteCandidatePriority gives each local ICE-lite candidate a unique
-// priority.
+// setUniqueCandidatePriority gives each local candidate a unique
+// priority that doesn't depend on gather order, so it stays stable across ICE
+// restarts.
+
 // https://datatracker.ietf.org/doc/html/rfc8445#section-5.1.2
-func (a *Agent) setUniqueLiteCandidatePriority(cand Candidate) {
-	if !a.lite {
+func (a *Agent) setUniqueCandidatePriority(cand Candidate) {
+	if cand.hasPriorityOverride() {
 		return
 	}
 
@@ -1355,15 +1279,15 @@ func (a *Agent) setUniqueLiteCandidatePriority(cand Candidate) {
 		}
 	}
 
-	priority := cand.Priority()
 	for {
-		if _, ok := used[priority]; !ok {
-			cand.setPriority(priority)
+		if _, ok := used[cand.Priority()]; !ok {
+			return
+		}
+		if !cand.lowerLocalPreference() {
+			a.log.Warnf("No unique priority left for candidate %s, using %d", cand, cand.Priority())
 
 			return
 		}
-
-		priority -= 1 << 8
 	}
 }
 
@@ -1392,9 +1316,74 @@ func (a *Agent) cleanupCandidate(cand Candidate, candidateConn net.PacketConn, r
 	if err := cand.close(); err != nil {
 		a.log.Warnf("Failed to close %s candidate: %v", reason, err)
 	}
+	a.startedCandidatesMu.Lock()
+	shared := false
+	for candidate := range a.startedCandidates {
+		if candidate.conn == candidateConn {
+			shared = true
+
+			break
+		}
+	}
+	a.startedCandidatesMu.Unlock()
+	if shared {
+		return
+	}
 	if err := candidateConn.Close(); err != nil {
 		a.log.Warnf("Failed to close %s candidate connection: %v", reason, err)
 	}
+}
+
+// addCandidateOnLoop registers a local candidate and pairs it with remotes the
+// candidate can write to. Callers already holding the event loop use it instead
+// of addCandidate, whose loop.Run would block on the task they are running in.
+func (a *Agent) addCandidateOnLoop(
+	cand Candidate,
+	candidateConn net.PacketConn,
+	generation uint64,
+	errorOnDuplicate bool,
+) error {
+	if a.gatherGeneration != generation {
+		a.log.Debugf(
+			"Ignoring candidate from different gather generation (a: %d c: %d)",
+			a.gatherGeneration,
+			generation,
+		)
+		a.cleanupCandidate(cand, candidateConn, "old")
+
+		return nil
+	}
+
+	set := a.localCandidates[cand.NetworkType()]
+	if slices.ContainsFunc(set, func(existing Candidate) bool { return existing.Equal(cand) }) {
+		if errorOnDuplicate {
+			return errDuplicateCandidate
+		}
+
+		a.log.Debugf("Ignore duplicate candidate: %s", cand)
+		a.cleanupCandidate(cand, candidateConn, "duplicate")
+
+		return nil
+	}
+
+	a.setCandidateExtensions(cand, generation)
+	cand.start(a, candidateConn, a.startedCh)
+	a.setUniqueCandidatePriority(cand)
+	a.localCandidates[cand.NetworkType()] = append(set, cand)
+
+	for _, remote := range a.remoteCandidates[cand.NetworkType()] {
+		if canPair(cand, remote) {
+			a.addPair(cand, remote)
+		}
+	}
+
+	a.requestConnectivityCheck()
+
+	if !cand.filterForLocationTracking() {
+		a.candidateNotifier.Enqueue(cand)
+	}
+
+	return nil
 }
 
 func (a *Agent) addCandidate(
@@ -1410,53 +1399,14 @@ func (a *Agent) addCandidate(
 
 	var addErr error
 	err := a.loop.Run(ctx, func(context.Context) {
+		if addErr = ctx.Err(); addErr != nil {
+			return
+		}
 		candidateGeneration := a.gatherGeneration
 		if generation != nil {
 			candidateGeneration = *generation
 		}
-		if a.gatherGeneration != candidateGeneration {
-			a.log.Debugf(
-				"Ignoring candidate from different gather generation (a: %d c: %d)",
-				a.gatherGeneration,
-				candidateGeneration,
-			)
-			a.cleanupCandidate(cand, candidateConn, "old")
-
-			return
-		}
-
-		set := a.localCandidates[cand.NetworkType()]
-		for _, candidate := range set {
-			if candidate.Equal(cand) {
-				if errorOnDuplicate {
-					addErr = errDuplicateCandidate
-
-					return
-				}
-
-				a.log.Debugf("Ignore duplicate candidate: %s", cand)
-				a.cleanupCandidate(cand, candidateConn, "duplicate")
-
-				return
-			}
-		}
-
-		a.setCandidateExtensions(cand, candidateGeneration)
-		cand.start(a, candidateConn, a.startedCh)
-		a.setUniqueLiteCandidatePriority(cand)
-
-		set = append(set, cand)
-		a.localCandidates[cand.NetworkType()] = set
-
-		for _, remoteCandidate := range a.remoteCandidates[cand.NetworkType()] {
-			a.addPair(cand, remoteCandidate)
-		}
-
-		a.requestConnectivityCheck()
-
-		if !cand.filterForLocationTracking() {
-			a.candidateNotifier.EnqueueCandidate(cand)
-		}
+		addErr = a.addCandidateOnLoop(cand, candidateConn, candidateGeneration, errorOnDuplicate)
 	})
 	if err != nil {
 		return err
@@ -1690,18 +1640,23 @@ func (a *Agent) sendBindingRequest(msg *stun.Message, local, remote Candidate) {
 		nominationValue = &nomination.Value
 	}
 
+	pair := a.findPair(local, remote)
+	if pair != nil && pair.consentRevoked {
+		return
+	}
 	a.invalidatePendingBindingRequests(time.Now())
 	a.pendingBindingRequests = append(a.pendingBindingRequests, bindingRequest{
 		timestamp:       time.Now(),
 		transactionID:   msg.TransactionID,
 		destination:     remote.addrPort(),
+		source:          local.addrPort(),
 		networkType:     remote.NetworkType(),
 		isControlling:   msg.Contains(stun.AttrICEControlling),
 		isUseCandidate:  msg.Contains(stun.AttrUseCandidate),
 		nominationValue: nominationValue,
 	})
 
-	if pair := a.findPair(local, remote); pair != nil {
+	if pair != nil {
 		pair.UpdateRequestSent()
 	} else {
 		a.log.Warnf("Failed to find pair for add binding request from %s to %s", local, remote)
@@ -1727,6 +1682,7 @@ func (a *Agent) sendBindingSuccess(m *stun.Message, local, remote Candidate) {
 			Port: port,
 		},
 	}
+	attributes = a.appendPiggybackAttributes(attributes)
 	attributes = append(attributes,
 		stun.NewShortTermIntegrity(a.localPwd),
 		stun.Fingerprint)
@@ -1764,13 +1720,20 @@ func (a *Agent) invalidatePendingBindingRequests(filterTime time.Time) {
 	}
 }
 
-// Assert that the passed TransactionID is in our pendingBindingRequests and returns the destination
-// If the bindingRequest was valid remove it from our pending cache.
-func (a *Agent) handleInboundBindingSuccess(id [stun.TransactionIDSize]byte) (bool, *bindingRequest, time.Duration) {
+// handleInboundBindingResponse consumes a pending request only when the transaction and addresses match.
+func (a *Agent) handleInboundBindingResponse(
+	id [stun.TransactionIDSize]byte, local Candidate, remote netip.AddrPort,
+) (bool, *bindingRequest, time.Duration) {
 	a.invalidatePendingBindingRequests(time.Now())
 	for i := range a.pendingBindingRequests {
 		if a.pendingBindingRequests[i].transactionID == id {
 			validBindingRequest := a.pendingBindingRequests[i]
+			if !responseSymmetric(&validBindingRequest, local, remote) {
+				a.log.Debugf("Discard response: expected (%s -> %s), actual (%s -> %s)",
+					validBindingRequest.source, validBindingRequest.destination, local.addrPort(), remote)
+
+				return false, nil, 0
+			}
 			a.pendingBindingRequests = append(a.pendingBindingRequests[:i], a.pendingBindingRequests[i+1:]...)
 
 			return true, &validBindingRequest, time.Since(validBindingRequest.timestamp)
@@ -1808,18 +1771,6 @@ func (a *Agent) handleRoleConflict(msg *stun.Message, local, remote Candidate, r
 	} else {
 		a.setRole(!a.isControlling.Load())
 	}
-}
-
-// sendBadRequest rejects a request that lacks USERNAME or MESSAGE-INTEGRITY, as RFC 8489 section 9.1.3
-// requires. Some DDoS filters send such a request and only let peers that reject it through.
-func (a *Agent) sendBadRequest(msg *stun.Message, local, remote Candidate) {
-	out, err := stun.Build(msg, stun.BindingError, stun.CodeBadRequest, stun.Fingerprint)
-	if err != nil {
-		a.log.Warnf("Failed to build Bad Request from: %s to: %s error: %s", local, remote, err)
-
-		return
-	}
-	a.sendSTUN(out, local, remote)
 }
 
 // handleInbound processes STUN traffic from a remote candidate.
@@ -1881,12 +1832,24 @@ func (a *Agent) handleInboundResponse(
 		return false
 	}
 
+	if pair := a.findPair(local, remoteCandidate); pair != nil {
+		if pair.consentRevoked {
+			return false
+		}
+		if a.consentExpired(pair) {
+			a.revokeConsent(pair)
+
+			return false
+		}
+	}
+
 	a.getSelector().HandleSuccessResponse(msg, local, remoteCandidate, remote)
 
 	return true
 }
 
-func (a *Agent) handleInboundRequest( //nolint:cyclop
+//nolint:cyclop
+func (a *Agent) handleInboundRequest(
 	remoteCandidate, local Candidate, remote netip.AddrPort, msg *stun.Message,
 ) (remoteCand Candidate, ok bool) {
 	a.log.Tracef(
@@ -1895,15 +1858,6 @@ func (a *Agent) handleInboundRequest( //nolint:cyclop
 		local,
 		msg.Contains(stun.AttrUseCandidate),
 	)
-
-	if !msg.Contains(stun.AttrUsername) || !msg.Contains(stun.AttrMessageIntegrity) {
-		a.log.Debugf("Reject request without username or integrity from (%s)", remote)
-		if remoteCandidate != nil && stun.Fingerprint.Check(msg) == nil {
-			a.sendBadRequest(msg, local, remoteCandidate)
-		}
-
-		return nil, false
-	}
 
 	if err := stunx.AssertUsername(msg, a.localUfrag+":"+a.remoteUfrag); err != nil {
 		a.log.Warnf("Discard request with wrong username from (%s), %v", remote, err)
@@ -1931,8 +1885,6 @@ func (a *Agent) handleInboundRequest( //nolint:cyclop
 			Address:   canonicalAddr(remote.Addr()).String(),
 			Port:      int(remote.Port()),
 			Component: local.Component(),
-			RelAddr:   "",
-			RelPort:   0,
 		}
 
 		// A peer-reflexive candidate SHOULD take its priority from the PRIORITY
@@ -1957,6 +1909,21 @@ func (a *Agent) handleInboundRequest( //nolint:cyclop
 		}
 	}
 
+	if pair := a.findPair(local, remoteCandidate); pair != nil &&
+		(pair.consentRevoked || a.consentExpired(pair)) {
+		if response, err := stun.Build(msg, stun.BindingError, stun.ErrorCodeAttribute{Code: stun.CodeForbidden},
+			stun.NewShortTermIntegrity(a.localPwd), stun.Fingerprint); err != nil {
+			a.log.Warnf("Failed to build consent revocation response: %v", err)
+		} else {
+			a.sendSTUN(response, local, remoteCandidate)
+		}
+		a.revokeConsent(pair)
+
+		return nil, false
+	}
+
+	a.reportPiggybackingFromMessage(msg, remoteCandidate)
+
 	// Support Remotes that don't set a TIE-BREAKER. Not standards compliant, but
 	// keeping to maintain backwards compat
 	remoteTieBreaker := &AttrControl{}
@@ -1971,6 +1938,7 @@ func (a *Agent) handleInboundRequest( //nolint:cyclop
 	return remoteCandidate, true
 }
 
+//nolint:cyclop
 func (a *Agent) handleInboundErrorResponse(
 	remoteCandidate, local Candidate, remote netip.AddrPort, msg *stun.Message,
 ) bool {
@@ -1991,30 +1959,35 @@ func (a *Agent) handleInboundErrorResponse(
 		return false
 	}
 
-	if errCode.Code != stun.CodeRoleConflict {
+	if errCode.Code != stun.CodeForbidden && errCode.Code != stun.CodeRoleConflict {
 		a.log.Debugf("Received STUN error response %d (%s) from %s", errCode.Code, errCode.Reason, remote)
 
 		return false
 	}
 
-	a.log.Warnf("Received role conflict error (487) from %s, switching role", remote)
+	var pair *CandidatePair
+	if remoteCandidate != nil {
+		pair = a.findPair(local, remoteCandidate)
+	}
+	if errCode.Code == stun.CodeForbidden && pair == nil {
+		return false
+	}
 
-	found, bindingReq, _ := a.handleInboundBindingSuccess(msg.TransactionID)
+	found, bindingReq, _ := a.handleInboundBindingResponse(msg.TransactionID, local, remote)
 	if !found {
-		a.log.Debugf("Received role conflict error for unknown transaction ID, ignoring")
+		a.log.Debugf("Received STUN error %d with no matching request, ignoring", errCode.Code)
 
 		return false
 	}
 
-	if !responseSymmetric(bindingReq, local, remote) {
-		a.log.Debugf(
-			"Discard message: transaction source and destination does not match expected(%s), actual(%s)",
-			bindingReq.destination,
-			remote,
-		)
+	if errCode.Code == stun.CodeForbidden {
+		a.log.Warnf("Received authenticated STUN 403; revoking consent for %s", pair)
+		a.revokeConsent(pair)
 
 		return false
 	}
+
+	a.log.Warnf("Received role conflict error (487) from %s, switching role", remote)
 
 	// The new role is determined by the role advertised in the request, not
 	// by the agent's current role. Other in-flight checks may have already
@@ -2029,12 +2002,13 @@ func (a *Agent) handleInboundErrorResponse(
 	a.log.Debugf("Switched ICE role %s → %s after receiving 487 error", oldRole, a.role())
 
 	// Re-enqueue the candidate pair in the triggered-check queue per RFC 8445 §7.2.5.1.
-	if remoteCandidate == nil {
+	switch {
+	case remoteCandidate == nil:
 		a.log.Warnf("Cannot re-enqueue candidate pair, remote candidate not found for %s", bindingReq.destination)
-	} else if pair := a.findPair(local, remoteCandidate); pair != nil {
+	case pair != nil:
 		pair.state = CandidatePairStateWaiting
 		pair.bindingRequestCount = 0
-	} else {
+	default:
 		a.log.Warnf("Cannot re-enqueue candidate pair for %s, not found in checklist", bindingReq.destination)
 	}
 
@@ -2096,6 +2070,7 @@ func (a *Agent) closeMulticastConn() {
 		if err := a.mDNSConn.Close(); err != nil {
 			a.log.Warnf("Failed to close mDNS Conn: %v", err)
 		}
+		a.mDNSConn = nil
 	}
 }
 
@@ -2123,100 +2098,14 @@ func (a *Agent) SetRemoteICELite(lite bool) error {
 	})
 }
 
-// UpdateOptions applies the given options to the agent at runtime.
-// Only a subset of options can be updated after agent creation:
-//   - WithUrls: updates STUN/TURN server URLs (takes effect on next GatherCandidates call)
-//
-// Returns an error if the agent is closed or if an unsupported option is provided.
-func (a *Agent) UpdateOptions(opts ...AgentOption) error {
-	var optErr error
-
-	err := a.loop.Run(a.loop, func(_ context.Context) {
-		for _, opt := range opts {
-			if optErr = opt(a); optErr != nil {
-				return
-			}
-		}
-	})
-	if err != nil {
-		return err
-	}
-
-	return optErr
-}
-
-// Restart restarts the ICE Agent with the provided ufrag/pwd
-// If no ufrag/pwd is provided the Agent will generate one itself
-//
-// If there is a gatherer routine currently running, Restart will
-// cancel it.
-// After a Restart, the user must then call GatherCandidates explicitly
-// to start generating new ones.
-func (a *Agent) Restart(ufrag, pwd string) error { //nolint:cyclop
-	if ufrag == "" {
-		var err error
-		ufrag, err = generateUFrag()
-		if err != nil {
-			return err
-		}
-	}
-	if pwd == "" {
-		var err error
-		pwd, err = generatePwd()
-		if err != nil {
-			return err
-		}
-	}
-
-	if err := validateLocalCredentials(ufrag, pwd); err != nil {
-		return err
-	}
-
-	if runErr := a.loop.Run(a.loop, func(_ context.Context) {
-		// Cancel the previous gather before resetting its state.
-		a.gatherCandidateCancel()
-		if a.constructed {
-			a.gatherGeneration++
-		}
-		a.gatheringState = GatheringStateNew
-
-		// Initial construction must preserve a mux connection pre-created by
-		// the listener from the incoming STUN request.
-		if a.constructed {
-			a.removeUfragFromMux()
-		}
-		a.localUfrag = ufrag
-		a.localPwd = pwd
-		a.remoteUfrag = ""
-		a.remotePwd = ""
-		a.remoteCandidateGeneration++
-		a.checklist = make([]*CandidatePair, 0)
-		a.pairsByID = make(map[uint64]*CandidatePair)
-		a.pendingBindingRequests = make([]bindingRequest, 0)
-		a.setSelectedPair(nil)
-		a.deleteAllCandidates()
-		a.setSelector()
-
-		// Restart is used by NewAgent. Accept/Connect should be used to move to checking
-		// for new Agents
-		if a.connectionState != ConnectionStateNew {
-			a.updateConnectionState(ConnectionStateChecking)
-		}
-	}); runErr != nil {
-		return runErr
-	}
-
-	return nil
-}
-
-func (a *Agent) completeGathering(generation uint64) error {
-	if err := a.loop.Run(a.loop, func(context.Context) {
-		if generation != a.gatherGeneration || a.gatheringState != GatheringStateGathering {
+func (a *Agent) completeGathering(ctx context.Context, generation uint64) error {
+	if err := a.loop.Run(ctx, func(context.Context) {
+		if ctx.Err() != nil || generation != a.gatherGeneration || a.gatheringState != GatheringStateGathering {
 			return
 		}
 
 		a.gatheringState = GatheringStateComplete
-		a.candidateNotifier.EnqueueCandidate(nil)
+		a.candidateNotifier.Enqueue(nil)
 	}); err != nil {
 		return err
 	}
@@ -2283,8 +2172,16 @@ func (a *Agent) getNominationValue() uint32 {
 
 // RenominateCandidate allows the controlling ICE agent to nominate a new candidate pair.
 // This implements the continuous renomination feature from draft-thatcher-ice-renomination-01.
+// It returns once the request is queued; a later call replaces any unsent request.
+// The agent loop looks up the pair and sends the request, logging errors (including
+// a missing candidate pair) instead of returning them to the caller.
 func (a *Agent) RenominateCandidate(local, remote Candidate) error {
-	if !a.isControlling.Load() {
+	pending := a.getSelector().PendingNomination()
+	if err := a.loop.Err(); err != nil {
+		return err
+	}
+
+	if pending == nil {
 		return ErrOnlyControllingAgentCanRenominate
 	}
 
@@ -2292,10 +2189,28 @@ func (a *Agent) RenominateCandidate(local, remote Candidate) error {
 		return ErrRenominationNotEnabled
 	}
 
+	pending.Store(&pendingNomination{local: local, remote: remote})
+	a.requestConnectivityCheck()
+
+	return nil
+}
+
+func (a *Agent) renominateCandidate(slot *atomic.Pointer[pendingNomination]) error {
+	if slot == nil {
+		return nil
+	}
+	pending := slot.Swap(nil)
+	if pending == nil {
+		return nil
+	}
+
 	// Find the candidate pair
-	pair := a.findPair(local, remote)
+	pair := a.findPair(pending.local, pending.remote)
 	if pair == nil {
 		return ErrCandidatePairNotFound
+	}
+	if pair.state == CandidatePairStateFailed {
+		return nil
 	}
 
 	// Send nomination with custom attribute
@@ -2321,6 +2236,7 @@ func (a *Agent) sendNominationRequest(pair *CandidatePair, nominationValue uint3
 		a.log.Tracef("Sending renomination request from %s to %s with nomination value %d",
 			pair.Local, pair.Remote, nominationValue)
 	}
+	attributes = a.appendPiggybackAttributes(attributes)
 
 	attributes = append(attributes,
 		stun.NewShortTermIntegrity(a.remotePwd),
@@ -2349,37 +2265,21 @@ func (a *Agent) evaluateCandidatePairQuality(pair *CandidatePair) float64 { //no
 
 	score := float64(0)
 
-	// Type preference scoring (host=100, srflx=50, prflx=30, relay=10)
-	localTypeScore := float64(0)
-	switch pair.Local.Type() {
-	case CandidateTypeHost:
-		localTypeScore = 100
-	case CandidateTypeServerReflexive:
-		localTypeScore = 50
-	case CandidateTypePeerReflexive:
-		localTypeScore = 30
-	case CandidateTypeRelay:
-		localTypeScore = 10
-	case CandidateTypeUnspecified:
-		localTypeScore = 0
+	// Average the local and remote type preferences (host=100, srflx=50, prflx=30, relay=10).
+	for _, candidateType := range []CandidateType{pair.Local.Type(), pair.Remote.Type()} {
+		switch candidateType {
+		case CandidateTypeHost:
+			score += 100
+		case CandidateTypeServerReflexive:
+			score += 50
+		case CandidateTypePeerReflexive:
+			score += 30
+		case CandidateTypeRelay:
+			score += 10
+		case CandidateTypeUnspecified:
+		}
 	}
-
-	remoteTypeScore := float64(0)
-	switch pair.Remote.Type() {
-	case CandidateTypeHost:
-		remoteTypeScore = 100
-	case CandidateTypeServerReflexive:
-		remoteTypeScore = 50
-	case CandidateTypePeerReflexive:
-		remoteTypeScore = 30
-	case CandidateTypeRelay:
-		remoteTypeScore = 10
-	case CandidateTypeUnspecified:
-		remoteTypeScore = 0
-	}
-
-	// Combined type score (average of local and remote)
-	score += (localTypeScore + remoteTypeScore) / 2
+	score /= 2
 
 	// RTT scoring (convert to penalty, lower RTT = higher score)
 	// Use current RTT if available, otherwise assume high latency
@@ -2478,4 +2378,25 @@ func (a *Agent) findBestCandidatePair() *CandidatePair {
 	}
 
 	return best
+}
+
+func (a *Agent) hostIPFilter() func(net.IP) bool {
+	return func(ip net.IP) bool {
+		return a.ipFilter == nil || a.ipFilter(IPFilterInfo{IP: ip, CandidateType: CandidateTypeHost})
+	}
+}
+
+func (a *Agent) filteredLocalAddrs(addrs []ifaceAddr, candidateType CandidateType) []ifaceAddr {
+	if a.ipFilter == nil {
+		return addrs
+	}
+
+	filtered := make([]ifaceAddr, 0, len(addrs))
+	for _, addr := range addrs {
+		if a.ipFilter(IPFilterInfo{IP: addr.addr.AsSlice(), CandidateType: candidateType}) {
+			filtered = append(filtered, addr)
+		}
+	}
+
+	return filtered
 }

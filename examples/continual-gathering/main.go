@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
-// Package main demonstrates the ContinualGatheringPolicy feature
+// Package main demonstrates continual gathering using a transport network change detector.
 package main
 
 import (
@@ -14,143 +14,91 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/pion/ice/v4"
-	"github.com/pion/logging"
+	"github.com/pion/ice/v5"
+	"github.com/pion/transport/v5/netchange"
 )
 
-func main() { //nolint:cyclop
-	var gatheringMode string
-	var monitorInterval time.Duration
-
-	flag.StringVar(&gatheringMode, "mode", "continually", "Gathering mode: 'once' or 'continually'")
-	flag.DurationVar(&monitorInterval, "interval", 2*time.Second, "Network monitoring interval (for continual mode)")
+func main() {
+	mode := flag.String("mode", "continually", "Gathering mode: 'once' or 'continually'")
+	interval := flag.Duration("interval", 2*time.Second, "Network refresh fallback interval")
 	flag.Parse()
-
-	// Determine gathering policy
-	var policy ice.ContinualGatheringPolicy
-	switch gatheringMode {
-	case "once":
-		policy = ice.GatherOnce
-		fmt.Println("Using GatherOnce policy - gathering will complete after initial collection")
-	case "continually":
-		policy = ice.GatherContinually
-		fmt.Printf("Using GatherContinually policy - monitoring for network changes every %v\n", monitorInterval)
-	default:
-		log.Fatalf("Invalid mode: %s. Use 'once' or 'continually'", gatheringMode)
+	if *mode != "once" && *mode != "continually" {
+		log.Fatal("Invalid mode: use 'once' or 'continually'")
+	}
+	if *interval <= 0 {
+		log.Fatal("Interval must be positive")
 	}
 
-	// Create logger
-	loggerFactory := logging.NewDefaultLoggerFactory()
-	loggerFactory.DefaultLogLevel = logging.LogLevelDebug
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, *mode, *interval); err != nil {
+		log.Printf("Continual gathering failed: %v", err)
+	}
+}
 
-	// Create ICE agent with the specified gathering policy using AgentOptions
-	agent, err := ice.NewAgentWithOptions(
-		ice.WithNetworkTypes([]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}),
-		ice.WithCandidateTypes([]ice.CandidateType{ice.CandidateTypeHost}),
-		ice.WithContinualGatheringPolicy(policy),
-		ice.WithNetworkMonitorInterval(monitorInterval),
+func run(ctx context.Context, mode string, interval time.Duration) error { //nolint:cyclop
+	detector, err := netchange.NewDetector(
+		netchange.WithPlatformTimeout(interval),
+		netchange.WithPollInterval(interval),
 	)
 	if err != nil {
-		log.Fatalf("Failed to create agent: %v", err)
+		return err
 	}
+	defer func() {
+		if closeErr := detector.Close(); closeErr != nil {
+			log.Printf("Failed to close detector: %v", closeErr)
+		}
+	}()
 
+	agent, err := ice.NewAgent(ice.WithNet(detector)) //nolint:contextcheck // NewAgent has no context option.
+	if err != nil {
+		return err
+	}
 	defer func() {
 		if closeErr := agent.Close(); closeErr != nil {
 			log.Printf("Failed to close agent: %v", closeErr)
 		}
 	}()
 
-	// Track candidates
-	candidateCount := 0
-	candidateMap := make(map[string]ice.Candidate)
-
-	// Set up candidate handler
-	err = agent.OnCandidate(func(candidate ice.Candidate) {
+	gathered := make(chan struct{}, 1)
+	if err = agent.OnCandidate(func(candidate ice.Candidate) {
 		if candidate == nil {
-			if policy == ice.GatherOnce {
-				fmt.Println("\n=== Gathering completed (no more candidates) ===")
-			}
+			fmt.Println("=== Gathering pass completed ===")
+			gathered <- struct{}{}
 
 			return
 		}
-
-		candidateCount++
-		candidateID := candidate.String()
-
-		if _, exists := candidateMap[candidateID]; !exists {
-			candidateMap[candidateID] = candidate
-			fmt.Printf("[%s] Candidate #%d: %s\n", time.Now().Format("15:04:05"), candidateCount, candidate)
-		}
-	})
-	if err != nil {
-		log.Fatalf("Failed to set candidate handler: %v", err) //nolint:gocritic
+		fmt.Printf("[%s] Candidate: %s\n", time.Now().Format("15:04:05"), candidate)
+	}); err != nil {
+		return err
 	}
 
-	// Start gathering
-	fmt.Println("\n=== Starting candidate gathering ===")
-	err = agent.GatherCandidates()
-	if err != nil {
-		log.Fatalf("Failed to start gathering: %v", err)
-	}
-
-	// Set up signal handling for graceful shutdown
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-
-	// Create a context for periodic status checks
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	// Periodically check and display gathering state
-	go func() {
-		ticker := time.NewTicker(5 * time.Second)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				state, err := agent.GetGatheringState() //nolint:contextcheck
-				if err != nil {
-					log.Printf("Failed to get gathering state: %v", err)
-
-					continue
-				}
-
-				localCandidates, err := agent.GetLocalCandidates() //nolint:contextcheck
-				if err != nil {
-					log.Printf("Failed to get local candidates: %v", err)
-
-					continue
-				}
-
-				fmt.Printf("\n[%s] Status: GatheringState=%s, Candidates=%d\n",
-					time.Now().Format("15:04:05"), state, len(localCandidates))
-
-				if policy == ice.GatherContinually {
-					fmt.Println("Tip: Try changing network interfaces (connect/disconnect WiFi, enable/disable network adapters)")
-					fmt.Println("     New candidates will be discovered automatically!")
-				}
+	fmt.Println("Monitoring network interfaces. Press Ctrl+C to exit.")
+	for {
+		// The first Check returns the initial interfaces immediately. Later calls
+		// block until a change and refresh the network snapshot used by the agent.
+		changes, checkErr := detector.Check(ctx)
+		if checkErr != nil {
+			if ctx.Err() != nil {
+				return nil
 			}
+
+			return checkErr
 		}
-	}()
-
-	// Wait for interrupt signal
-	fmt.Println("\nPress Ctrl+C to exit...")
-	<-sigChan
-
-	fmt.Println("\n=== Shutting down ===")
-	cancel()
-
-	// Display final statistics
-	state, _ := agent.GetGatheringState()
-	localCandidates, _ := agent.GetLocalCandidates()
-
-	fmt.Printf("\nFinal Statistics:\n")
-	fmt.Printf("  Gathering Policy: %s\n", policy)
-	fmt.Printf("  Gathering State: %s\n", state)
-	fmt.Printf("  Total Candidates Discovered: %d\n", candidateCount)
-	fmt.Printf("  Unique Candidates: %d\n", len(candidateMap))
-	fmt.Printf("  Current Active Candidates: %d\n", len(localCandidates))
+		fmt.Printf("Network changes: %v\n", changes)
+		if err = agent.Gather( //nolint:contextcheck // Gather uses the agent's lifetime context.
+			ice.WithNetworkTypes([]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}),
+			ice.WithCandidateTypes([]ice.CandidateType{ice.CandidateTypeHost}),
+		); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-gathered:
+		}
+		if mode == "once" {
+			return nil
+		}
+	}
 }

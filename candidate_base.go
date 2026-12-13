@@ -12,13 +12,14 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 	"github.com/pion/transport/v5/packetio"
 )
 
@@ -29,11 +30,9 @@ type candidateBase struct {
 	networkType   NetworkType
 	candidateType CandidateType
 
-	component      uint16
-	address        string
-	port           int
-	relatedAddress *CandidateRelatedAddress
-	tcpType        TCPType
+	component uint16
+	address   string
+	port      int
 
 	resolvedAddr     net.Addr
 	resolvedAddrPort netip.AddrPort
@@ -55,8 +54,9 @@ type candidateBase struct {
 	priorityOverride   uint32
 
 	relayLocalPreference uint16
+	localPreferenceStep  uint8
 
-	remoteCandidateCaches sync.Map // map[AddrPort]Candidate
+	remoteCandidateCaches sync.Map // map[netip.AddrPort]Candidate
 	isLocationTracked     bool
 	extensions            []CandidateExtension
 }
@@ -157,9 +157,17 @@ func (c *candidateBase) SetComponent(component uint16) {
 }
 
 // LocalPreference returns the local preference for this candidate.
+// In the local preference, the format is (step << 8) | address precedence:
+// the RFC 6724 precedence keeps address families apart, and
+// the step drops when two candidates would collide to separates
+// candidates of the same family.
+// Unlike libwebrtc, the high byte is a counter rather than a network adapter
+// preference, since Pion has no adapter types.
 func (c *candidateBase) LocalPreference() uint16 { //nolint:cyclop
 	if c.candidateType == CandidateTypeRelay {
-		return c.relayLocalPreference
+		otherPref := (maxRelayLocalPreferenceStep-uint16(c.localPreferenceStep))<<8 | c.addressPrecedence()
+
+		return (1<<13)*c.relayLocalPreference + otherPref
 	}
 
 	if c.NetworkType().IsTCP() {
@@ -198,12 +206,12 @@ func (c *candidateBase) LocalPreference() uint16 { //nolint:cyclop
 		// other-pref is the preference for the particular IP address from which
 		// the candidate was obtained.  When there is only a single IP address,
 		// this value SHOULD be set to the maximum allowed value (8191).
-		var otherPref uint16 = 8191
+		otherPref := (maxTCPLocalPreferenceStep-uint16(c.localPreferenceStep))<<8 | c.addressPrecedence()
 
 		directionPref := func() uint16 {
 			switch c.Type() {
 			case CandidateTypeHost, CandidateTypeRelay:
-				switch c.tcpType {
+				switch c.TCPType() {
 				case TCPTypeActive:
 					return 6
 				case TCPTypePassive:
@@ -214,7 +222,7 @@ func (c *candidateBase) LocalPreference() uint16 { //nolint:cyclop
 					return 0
 				}
 			case CandidateTypePeerReflexive, CandidateTypeServerReflexive:
-				switch c.tcpType {
+				switch c.TCPType() {
 				case TCPTypeSimultaneousOpen:
 					return 6
 				case TCPTypeActive:
@@ -234,16 +242,39 @@ func (c *candidateBase) LocalPreference() uint16 { //nolint:cyclop
 		return (1<<13)*directionPref + otherPref
 	}
 
-	return defaultLocalPreference
+	return (maxLocalPreferenceStep-uint16(c.localPreferenceStep))<<8 | c.addressPrecedence()
 }
 
-// RelatedAddress returns *CandidateRelatedAddress.
-func (c *candidateBase) RelatedAddress() *CandidateRelatedAddress {
-	return c.relatedAddress
+const (
+	maxLocalPreferenceStep      = 0xFF
+	maxTCPLocalPreferenceStep   = 0x1F
+	maxRelayLocalPreferenceStep = 0x1F
+)
+
+func (c *candidateBase) addressPrecedence() uint16 {
+	return uint16(ipAddressPrecedence(c.addrPort().Addr(), c.NetworkType()))
+}
+
+func (c *candidateBase) lowerLocalPreference() bool {
+	maxStep := uint8(maxLocalPreferenceStep)
+	switch {
+	case c.candidateType == CandidateTypeRelay:
+		maxStep = maxRelayLocalPreferenceStep
+	case c.NetworkType().IsTCP():
+		maxStep = maxTCPLocalPreferenceStep
+	}
+	if c.localPreferenceStep >= maxStep {
+		return false
+	}
+	c.localPreferenceStep++
+
+	return true
 }
 
 func (c *candidateBase) TCPType() TCPType {
-	return c.tcpType
+	extension, _ := c.GetExtension("tcptype")
+
+	return NewTCPType(extension.Value)
 }
 
 // start runs the candidate using the provided connection.
@@ -328,7 +359,7 @@ func (c *candidateBase) readPacket(buf []byte, attrs packetio.Attributes) (int, 
 }
 
 func (c *candidateBase) validateSTUNTrafficCache(addr netip.AddrPort) bool {
-	if candidate, ok := c.remoteCandidateCaches.Load(toAddrPortKey(addr)); ok {
+	if candidate, ok := c.remoteCandidateCaches.Load(canonicalAddrPort(addr)); ok {
 		remoteCandidate, ok := candidate.(Candidate)
 		if !ok {
 			return false
@@ -346,7 +377,7 @@ func (c *candidateBase) addRemoteCandidateCache(candidate Candidate, srcAddr net
 	if c.validateSTUNTrafficCache(srcAddr) {
 		return
 	}
-	c.remoteCandidateCaches.Store(toAddrPortKey(srcAddr), candidate)
+	c.remoteCandidateCaches.Store(canonicalAddrPort(srcAddr), candidate)
 }
 
 func (c *candidateBase) replaceRemoteCandidateCacheValues(oldRemote, newRemote Candidate) {
@@ -403,11 +434,8 @@ func (c *candidateBase) handleInboundSTUNMessage(buf []byte, srcAddr netip.AddrP
 	agent := c.agent()
 
 	msg := &stun.Message{
-		Raw: make([]byte, len(buf)),
+		Raw: slices.Clone(buf),
 	}
-
-	// Explicitly copy raw buffer so Message can own the memory.
-	copy(msg.Raw, buf)
 
 	if err := msg.Decode(); err != nil {
 		agent.log.Warnf("Failed to handle decode ICE from %s to %s: %v", c.addr(), srcAddr, err)
@@ -543,6 +571,10 @@ func (c *candidateBase) setPriority(priority uint32) {
 	c.priorityOverride = priority
 }
 
+func (c *candidateBase) hasPriorityOverride() bool {
+	return c.priorityOverride != 0
+}
+
 // prflxPriority returns the value a Binding request sent from this candidate
 // carries in its PRIORITY attribute: the candidate's priority recomputed with
 // the type preference of a peer-reflexive candidate.
@@ -578,8 +610,7 @@ func (c *candidateBase) transportAddressEqual(other Candidate) bool {
 // Equal is used to compare two candidateBases.
 func (c *candidateBase) Equal(other Candidate) bool {
 	return c.transportAddressEqual(other) &&
-		c.Type() == other.Type() &&
-		c.RelatedAddress().Equal(other.RelatedAddress())
+		c.Type() == other.Type()
 }
 
 // DeepEqual is same as Equal but also compares the extensions.
@@ -590,11 +621,11 @@ func (c *candidateBase) DeepEqual(other Candidate) bool {
 // String makes the candidateBase printable.
 func (c *candidateBase) String() string {
 	return fmt.Sprintf(
-		"%s %s %s%s (resolved: %v)",
+		"%s %s %s [%s] (resolved: %v)",
 		c.NetworkType(),
 		c.Type(),
 		net.JoinHostPort(c.Address(), strconv.Itoa(c.Port())),
-		c.relatedAddress,
+		c.marshalExtensions(),
 		c.resolvedAddr,
 	)
 }
@@ -643,6 +674,20 @@ func (c *candidateBase) addrPort() netip.AddrPort {
 	return c.resolvedAddrPort
 }
 
+func (c *candidateBase) canWriteTo(remote Candidate) bool {
+	conn, ok := c.conn.(*activeTCPConn)
+	if !ok {
+		return true
+	}
+	target := remote.addrPort()
+	if !conn.dialAddr.IsValid() || !target.IsValid() || conn.dialAddr.Port() != target.Port() {
+		return false
+	}
+
+	// IPv6 zones describe the local dialing interface, not the signaled remote.
+	return conn.dialAddr.Addr().Unmap().WithZone("") == target.Addr().Unmap().WithZone("")
+}
+
 func (c *candidateBase) setResolvedAddr(addr net.Addr) {
 	c.resolvedAddr = addr
 	c.resolvedAddrPort = netAddrToAddrPort(addr)
@@ -661,7 +706,32 @@ func (c *candidateBase) context() context.Context {
 }
 
 func (c *candidateBase) copy() (Candidate, error) {
-	return UnmarshalCandidate(c.Marshal())
+	address := c.Address()
+	if validateFQDN(address) && c.addrPort().IsValid() {
+		address = c.addrPort().Addr().String()
+	}
+	copied, err := UnmarshalCandidate(c.marshalAddress(address))
+	if err != nil {
+		return nil, err
+	}
+
+	var base *candidateBase
+	switch candidate := copied.(type) {
+	case *CandidateHost:
+		base = &candidate.candidateBase
+	case *CandidateServerReflexive:
+		base = &candidate.candidateBase
+	case *CandidatePeerReflexive:
+		base = &candidate.candidateBase
+	case *CandidateRelay:
+		base = &candidate.candidateBase
+	default:
+		return copied, nil
+	}
+	base.id = c.id
+	base.address = c.Address()
+
+	return copied, nil
 }
 
 func removeZoneIDFromAddress(addr string) string {
@@ -674,6 +744,10 @@ func removeZoneIDFromAddress(addr string) string {
 
 // Marshal returns the string representation of the ICECandidate.
 func (c *candidateBase) Marshal() string {
+	return c.marshalAddress(c.Address())
+}
+
+func (c *candidateBase) marshalAddress(address string) string {
 	val := c.Foundation()
 	if val == " " {
 		val = ""
@@ -684,16 +758,9 @@ func (c *candidateBase) Marshal() string {
 		c.Component(),
 		c.NetworkType().NetworkShort(),
 		c.Priority(),
-		removeZoneIDFromAddress(c.Address()),
+		removeZoneIDFromAddress(address),
 		c.Port(),
 		c.Type())
-
-	if r := c.RelatedAddress(); r != nil && r.Address != "" && r.Port != 0 {
-		val = fmt.Sprintf("%s raddr %s rport %d",
-			val,
-			r.Address,
-			r.Port)
-	}
 
 	extensions := c.marshalExtensions()
 
@@ -702,6 +769,18 @@ func (c *candidateBase) Marshal() string {
 	}
 
 	return val
+}
+
+func (c *candidateBase) setIPAddr(addr netip.Addr) error {
+	networkType, err := determineNetworkType(c.NetworkType().NetworkShort(), addr)
+	if err != nil {
+		return err
+	}
+
+	c.networkType = networkType
+	c.setResolvedAddr(createAddr(networkType, addr, c.port))
+
+	return nil
 }
 
 // CandidateExtension represents a single candidate extension
@@ -713,66 +792,31 @@ type CandidateExtension struct {
 }
 
 func (c *candidateBase) Extensions() []CandidateExtension {
-	tcpType := c.TCPType()
-	hasTCPType := 0
-	if tcpType != TCPTypeUnspecified {
-		hasTCPType = 1
-	}
-
-	extensions := make([]CandidateExtension, len(c.extensions)+hasTCPType)
-	// We store the TCPType in c.tcpType, but we need to return it as an extension.
-	if hasTCPType == 1 {
-		extensions[0] = CandidateExtension{
-			Key:   "tcptype",
-			Value: tcpType.String(),
-		}
-	}
-
-	copy(extensions[hasTCPType:], c.extensions)
-
-	return extensions
+	return append([]CandidateExtension{}, c.extensions...)
 }
 
-// Get returns the value of the given key if it exists.
 func (c *candidateBase) GetExtension(key string) (CandidateExtension, bool) {
-	extension := CandidateExtension{Key: key}
-
-	for i := range c.extensions {
-		if c.extensions[i].Key == key {
-			extension.Value = c.extensions[i].Value
-
+	for _, extension := range c.extensions {
+		if extension.Key == key {
 			return extension, true
 		}
 	}
 
-	// TCPType was manually set.
-	if key == "tcptype" && c.TCPType() != TCPTypeUnspecified { //nolint:goconst
-		extension.Value = c.TCPType().String()
+	return CandidateExtension{Key: key}, false
+}
 
-		return extension, true
+func validateCandidateExtension(ext CandidateExtension) error {
+	if ext.Key == "" || strings.ContainsAny(ext.Key+ext.Value, " \r\n\x00") {
+		return fmt.Errorf("%w: invalid extension %q", errParseExtension, ext.Key)
 	}
 
-	return extension, false
+	return nil
 }
 
 func (c *candidateBase) AddExtension(ext CandidateExtension) error {
-	if ext.Key == "tcptype" {
-		tcpType := NewTCPType(ext.Value)
-		if tcpType == TCPTypeUnspecified {
-			return fmt.Errorf("%w: invalid or unsupported TCPtype %s", errParseTCPType, ext.Value)
-		}
-
-		c.tcpType = tcpType
-
-		return nil
+	if err := validateCandidateExtension(ext); err != nil {
+		return err
 	}
-
-	if ext.Key == "" {
-		return fmt.Errorf("%w: key is empty", errParseExtension)
-	}
-
-	// per spec, Extensions aren't explicitly unique, we only set the first one.
-	// If the exteion is set multiple times.
 	for i := range c.extensions {
 		if c.extensions[i].Key == ext.Key {
 			c.extensions[i] = ext
@@ -780,28 +824,34 @@ func (c *candidateBase) AddExtension(ext CandidateExtension) error {
 			return nil
 		}
 	}
-
 	c.extensions = append(c.extensions, ext)
 
 	return nil
 }
 
-func (c *candidateBase) RemoveExtension(key string) (ok bool) {
-	if key == "tcptype" {
-		c.tcpType = TCPTypeUnspecified
-		ok = true
+// SetExtensions replaces all extensions, preserving order and duplicates.
+// It copies the input and leaves the candidate unchanged if validation fails.
+func (c *candidateBase) SetExtensions(extensions []CandidateExtension) error {
+	for _, ext := range extensions {
+		if err := validateCandidateExtension(ext); err != nil {
+			return err
+		}
 	}
+	c.extensions = append([]CandidateExtension{}, extensions...)
 
+	return nil
+}
+
+func (c *candidateBase) RemoveExtension(key string) bool {
 	for i := range c.extensions {
 		if c.extensions[i].Key == key {
 			c.extensions = append(c.extensions[:i], c.extensions[i+1:]...)
-			ok = true
 
-			break
+			return true
 		}
 	}
 
-	return ok
+	return false
 }
 
 // marshalExtensions returns the string representation of the candidate extensions.
@@ -849,10 +899,6 @@ func (c *candidateBase) extensionsEqual(other []CandidateExtension) bool {
 	}
 
 	return true
-}
-
-func (c *candidateBase) setExtensions(extensions []CandidateExtension) {
-	c.extensions = extensions
 }
 
 // UnmarshalCandidate Parses a candidate from a string
@@ -933,113 +979,43 @@ func UnmarshalCandidate(raw string) (Candidate, error) { //nolint:cyclop
 	// SP cand-type ("host" / "srflx" / "prflx" / "relay")
 	typ, pos := readCandidateStringToken(raw, pos)
 
-	raddr, rport, pos, err := tryReadRelativeAddrs(raw, pos)
+	extensions, err := unmarshalCandidateExtensions(raw[pos:])
 	if err != nil {
 		return nil, err
 	}
-
-	tcpType := TCPTypeUnspecified
-	var extensions []CandidateExtension
-	var tcpTypeRaw string
-
-	if pos < len(raw) {
-		extensions, tcpTypeRaw, err = unmarshalCandidateExtensions(raw[pos:])
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", errParseExtension, err) //nolint:errorlint // we wrap the error
-		}
-
-		if tcpTypeRaw != "" {
-			tcpType = NewTCPType(tcpTypeRaw)
-			if tcpType == TCPTypeUnspecified {
-				return nil, fmt.Errorf("%w: invalid or unsupported TCPtype %s", errParseTCPType, tcpTypeRaw)
-			}
-		}
-	}
-
-	// this code is ugly because we can't break backwards compatibility
-	// with the old way of parsing candidates
+	var candidate Candidate
 	switch typ {
 	case "host":
-		candidate, err := NewCandidateHost(&CandidateHostConfig{
-			"",
-			protocol,
-			address,
-			port,
-			component,
-			priority,
-			foundation,
-			tcpType,
-			false,
+		candidate, err = NewCandidateHost(&CandidateHostConfig{
+			Network: protocol, Address: address, Port: port, Component: component,
+			Priority: priority, Foundation: foundation,
 		})
-		if err != nil {
-			return nil, err
-		}
-
-		candidate.setExtensions(extensions)
-
-		return candidate, nil
 	case "srflx":
-		candidate, err := NewCandidateServerReflexive(&CandidateServerReflexiveConfig{
-			"",
-			protocol,
-			address,
-			port,
-			component,
-			priority,
-			foundation,
-			raddr,
-			rport,
+		candidate, err = NewCandidateServerReflexive(&CandidateServerReflexiveConfig{
+			Network: protocol, Address: address, Port: port, Component: component,
+			Priority: priority, Foundation: foundation,
 		})
-		if err != nil {
-			return nil, err
-		}
-
-		candidate.setExtensions(extensions)
-
-		return candidate, nil
 	case "prflx":
-		candidate, err := NewCandidatePeerReflexive(&CandidatePeerReflexiveConfig{
-			"",
-			protocol,
-			address,
-			port,
-			component,
-			priority,
-			foundation,
-			raddr,
-			rport,
+		candidate, err = NewCandidatePeerReflexive(&CandidatePeerReflexiveConfig{
+			Network: protocol, Address: address, Port: port, Component: component,
+			Priority: priority, Foundation: foundation,
 		})
-		if err != nil {
-			return nil, err
-		}
-
-		candidate.setExtensions(extensions)
-
-		return candidate, nil
 	case "relay":
-		candidate, err := NewCandidateRelay(&CandidateRelayConfig{
-			"",
-			protocol,
-			address,
-			port,
-			component,
-			priority,
-			foundation,
-			raddr,
-			rport,
-			"",
-			nil,
+		candidate, err = NewCandidateRelay(&CandidateRelayConfig{
+			Network: protocol, Address: address, Port: port, Component: component,
+			Priority: priority, Foundation: foundation,
 		})
-		if err != nil {
-			return nil, err
-		}
-
-		candidate.setExtensions(extensions)
-
-		return candidate, nil
 	default:
 		return nil, fmt.Errorf("%w (%s)", ErrUnknownCandidateTyp, typ)
 	}
+	if err != nil {
+		return nil, err
+	}
+	if err = candidate.SetExtensions(extensions); err != nil {
+		return nil, err
+	}
+
+	return candidate, nil
 }
 
 // Read an ice-char token from the raw string
@@ -1169,63 +1145,25 @@ func readCandidateByteString(raw string, start int) (string, int, error) {
 	return raw[start:], len(raw), nil
 }
 
-// Read and validate raddr and rport from the raw string
-// [SP rel-addr] [SP rel-port]
-// defined in https://datatracker.ietf.org/doc/html/rfc5245#section-15.1
-// .
-func tryReadRelativeAddrs(raw string, start int) (raddr string, rport, pos int, err error) {
-	key, pos := readCandidateStringToken(raw, start)
-
-	if key != "raddr" {
-		return "", 0, start, nil
-	}
-
-	if pos >= len(raw) {
-		return "", 0, 0, fmt.Errorf("%w: expected raddr value in %s", errParseRelatedAddr, raw)
-	}
-
-	raddr, pos = readCandidateStringToken(raw, pos)
-
-	if pos >= len(raw) {
-		return "", 0, 0, fmt.Errorf("%w: expected rport in %s", errParseRelatedAddr, raw)
-	}
-
-	key, pos = readCandidateStringToken(raw, pos)
-	if key != "rport" {
-		return "", 0, 0, fmt.Errorf("%w: expected rport in %s", errParseRelatedAddr, raw)
-	}
-
-	if pos >= len(raw) {
-		return "", 0, 0, fmt.Errorf("%w: expected rport value in %s", errParseRelatedAddr, raw)
-	}
-
-	rport, pos, err = readCandidatePort(raw, pos)
-	if err != nil {
-		return "", 0, 0, fmt.Errorf("%w: %v", errParseRelatedAddr, err) //nolint:errorlint // we wrap the error
-	}
-
-	return raddr, rport, pos, nil
-}
-
 // UnmarshalCandidateExtensions parses the candidate extensions from the raw string.
 // *(SP extension-att-name SP extension-att-value)
 // Where extension-att-name, and extension-att-value are byte-strings
 // as defined in https://tools.ietf.org/html/rfc5245#section-15.1
-func unmarshalCandidateExtensions(raw string) (extensions []CandidateExtension, rawTCPTypeRaw string, err error) {
+func unmarshalCandidateExtensions(raw string) (extensions []CandidateExtension, err error) {
 	extensions = make([]CandidateExtension, 0)
 
 	if raw == "" {
-		return extensions, "", nil
+		return extensions, nil
 	}
 
 	if raw[0] == 0x20 { // SP
-		return extensions, "", fmt.Errorf("%w: unexpected space %s", errParseExtension, raw)
+		return extensions, fmt.Errorf("%w: unexpected space %s", errParseExtension, raw)
 	}
 
 	for i := 0; i < len(raw); {
 		key, next, err := readCandidateByteString(raw, i)
 		if err != nil {
-			return extensions, "", fmt.Errorf(
+			return extensions, fmt.Errorf(
 				"%w: failed to read key %v", errParseExtension, err, //nolint: errorlint // we wrap the error
 			)
 		}
@@ -1236,21 +1174,15 @@ func unmarshalCandidateExtensions(raw string) (extensions []CandidateExtension, 
 		if i < len(raw) {
 			value, next, err = readCandidateByteString(raw, i)
 			if err != nil {
-				return extensions, "", fmt.Errorf(
+				return extensions, fmt.Errorf(
 					"%w: failed to read value %v", errParseExtension, err, //nolint: errorlint // we are wrapping the error
 				)
 			}
 			i = next
 		}
 
-		if key == "tcptype" {
-			rawTCPTypeRaw = value
-
-			continue
-		}
-
 		extensions = append(extensions, CandidateExtension{key, value})
 	}
 
-	return extensions, rawTCPTypeRaw, nil
+	return extensions, nil
 }

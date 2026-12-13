@@ -4,9 +4,11 @@
 package ice
 
 import (
+	"errors"
 	"fmt"
 	"net"
 
+	"github.com/pion/ice/v5/internal/netutil"
 	"github.com/pion/logging"
 	"github.com/pion/transport/v5"
 	"github.com/pion/transport/v5/stdnet"
@@ -22,18 +24,29 @@ type MultiUDPMuxDefault struct {
 
 // NewMultiUDPMuxDefault creates an instance of MultiUDPMuxDefault that
 // uses the provided UDPMux instances.
-func NewMultiUDPMuxDefault(muxes ...UDPMux) *MultiUDPMuxDefault {
+func NewMultiUDPMuxDefault(muxes ...UDPMux) (*MultiUDPMuxDefault, error) {
+	if len(muxes) == 0 {
+		return nil, errNoUDPMux
+	}
+
 	addrToMux := make(map[string]UDPMux)
-	for _, mux := range muxes {
+	for i, mux := range muxes {
+		if mux == nil {
+			return nil, fmt.Errorf("%w: index %d", errNilUDPMux, i)
+		}
+
 		for _, addr := range mux.GetListenAddresses() {
 			addrToMux[addr.String()] = mux
 		}
 	}
 
+	owned := make([]UDPMux, len(muxes))
+	copy(owned, muxes)
+
 	return &MultiUDPMuxDefault{
-		muxes:          muxes,
+		muxes:          owned,
 		localAddrToMux: addrToMux,
-	}
+	}, nil
 }
 
 // GetConn returns a PacketConn given the connection's ufrag and network
@@ -77,14 +90,16 @@ func (m *MultiUDPMuxDefault) GetListenAddresses() []net.Addr {
 	return addrs
 }
 
-// NewMultiUDPMuxFromPort creates an instance of MultiUDPMuxDefault that
-// listen all interfaces on the provided port.
+// NewMultiUDPMuxFromPort listens on the selected interface addresses on the provided port.
+// If some addresses are unavailable at bind time, it returns their errors alongside
+// a mux for the addresses it bound. The caller must close any non-nil mux, even
+// when an error is returned. Other bind failures close all sockets and return a nil mux.
 func NewMultiUDPMuxFromPort(port int, opts ...UDPMuxFromPortOption) (*MultiUDPMuxDefault, error) { //nolint:cyclop
 	params := multiUDPMuxFromPortParam{
 		networks: []NetworkType{NetworkTypeUDP4, NetworkTypeUDP6},
 	}
 	for _, opt := range opts {
-		opt.apply(&params)
+		opt(&params)
 	}
 
 	if params.net == nil {
@@ -99,6 +114,7 @@ func NewMultiUDPMuxFromPort(port int, opts ...UDPMuxFromPortOption) (*MultiUDPMu
 		return nil, err
 	}
 
+	var bindErrors []error
 	conns := make([]net.PacketConn, 0, len(addrs))
 	for _, addr := range addrs {
 		conn, listenErr := params.net.ListenUDP("udp", &net.UDPAddr{
@@ -107,6 +123,10 @@ func NewMultiUDPMuxFromPort(port int, opts ...UDPMuxFromPortOption) (*MultiUDPMu
 			Zone: addr.addr.Zone(),
 		})
 		if listenErr != nil {
+			bindErrors = append(bindErrors, listenErr)
+			if netutil.IsAddrUnavailable(listenErr) {
+				continue
+			}
 			err = listenErr
 
 			break
@@ -120,31 +140,38 @@ func NewMultiUDPMuxFromPort(port int, opts ...UDPMuxFromPortOption) (*MultiUDPMu
 		conns = append(conns, conn)
 	}
 
-	if err != nil {
+	if err != nil || (len(conns) == 0 && len(bindErrors) > 0) {
 		for _, conn := range conns {
 			_ = conn.Close()
 		}
 
-		return nil, err
+		return nil, errors.Join(bindErrors...)
 	}
 
 	muxes := make([]UDPMux, 0, len(conns))
 	for _, conn := range conns {
-		mux := NewUDPMuxDefault(UDPMuxParams{
+		mux, muxErr := NewUDPMuxDefault(UDPMuxParams{
 			Logger:  params.logger,
 			UDPConn: conn,
 			Net:     params.net,
 		})
+		if muxErr != nil {
+			return nil, muxErr
+		}
+
 		muxes = append(muxes, mux)
 	}
 
-	return NewMultiUDPMuxDefault(muxes...), nil
+	multi, err := NewMultiUDPMuxDefault(muxes...)
+	if err != nil {
+		return nil, err
+	}
+
+	return multi, errors.Join(bindErrors...)
 }
 
 // UDPMuxFromPortOption provide options for NewMultiUDPMuxFromPort.
-type UDPMuxFromPortOption interface {
-	apply(*multiUDPMuxFromPortParam)
-}
+type UDPMuxFromPortOption func(*multiUDPMuxFromPortParam)
 
 type multiUDPMuxFromPortParam struct {
 	ifFilter        func(string) (keep bool)
@@ -157,82 +184,58 @@ type multiUDPMuxFromPortParam struct {
 	net             transport.Net
 }
 
-type udpMuxFromPortOption struct {
-	f func(*multiUDPMuxFromPortParam)
-}
-
-func (o *udpMuxFromPortOption) apply(p *multiUDPMuxFromPortParam) {
-	o.f(p)
-}
-
 // UDPMuxFromPortWithInterfaceFilter set the filter to filter out interfaces that should not be used.
 func UDPMuxFromPortWithInterfaceFilter(f func(string) (keep bool)) UDPMuxFromPortOption {
-	return &udpMuxFromPortOption{
-		f: func(p *multiUDPMuxFromPortParam) {
-			p.ifFilter = f
-		},
+	return func(p *multiUDPMuxFromPortParam) {
+		p.ifFilter = f
 	}
 }
 
 // UDPMuxFromPortWithIPFilter set the filter to filter out IP addresses that should not be used.
 func UDPMuxFromPortWithIPFilter(f func(ip net.IP) (keep bool)) UDPMuxFromPortOption {
-	return &udpMuxFromPortOption{
-		f: func(p *multiUDPMuxFromPortParam) {
-			p.ipFilter = f
-		},
+	return func(p *multiUDPMuxFromPortParam) {
+		p.ipFilter = f
 	}
 }
 
 // UDPMuxFromPortWithNetworks set the networks that should be used. default is both IPv4 and IPv6.
 func UDPMuxFromPortWithNetworks(networks ...NetworkType) UDPMuxFromPortOption {
-	return &udpMuxFromPortOption{
-		f: func(p *multiUDPMuxFromPortParam) {
-			p.networks = networks
-		},
+	return func(p *multiUDPMuxFromPortParam) {
+		p.networks = networks
 	}
 }
 
 // UDPMuxFromPortWithReadBufferSize set the UDP connection read buffer size.
 func UDPMuxFromPortWithReadBufferSize(size int) UDPMuxFromPortOption {
-	return &udpMuxFromPortOption{
-		f: func(p *multiUDPMuxFromPortParam) {
-			p.readBufferSize = size
-		},
+	return func(p *multiUDPMuxFromPortParam) {
+		p.readBufferSize = size
 	}
 }
 
 // UDPMuxFromPortWithWriteBufferSize set the UDP connection write buffer size.
 func UDPMuxFromPortWithWriteBufferSize(size int) UDPMuxFromPortOption {
-	return &udpMuxFromPortOption{
-		f: func(p *multiUDPMuxFromPortParam) {
-			p.writeBufferSize = size
-		},
+	return func(p *multiUDPMuxFromPortParam) {
+		p.writeBufferSize = size
 	}
 }
 
 // UDPMuxFromPortWithLogger set the logger for the created UDPMux.
 func UDPMuxFromPortWithLogger(logger logging.LeveledLogger) UDPMuxFromPortOption {
-	return &udpMuxFromPortOption{
-		f: func(p *multiUDPMuxFromPortParam) {
-			p.logger = logger
-		},
+	return func(p *multiUDPMuxFromPortParam) {
+		p.logger = logger
 	}
 }
 
 // UDPMuxFromPortWithLoopback set loopback interface should be included.
 func UDPMuxFromPortWithLoopback() UDPMuxFromPortOption {
-	return &udpMuxFromPortOption{
-		f: func(p *multiUDPMuxFromPortParam) {
-			p.includeLoopback = true
-		},
+	return func(p *multiUDPMuxFromPortParam) {
+		p.includeLoopback = true
 	}
 }
 
 // UDPMuxFromPortWithNet sets the network transport to use.
 func UDPMuxFromPortWithNet(n transport.Net) UDPMuxFromPortOption {
-	return &udpMuxFromPortOption{
-		f: func(p *multiUDPMuxFromPortParam) {
-			p.net = n
-		},
+	return func(p *multiUDPMuxFromPortParam) {
+		p.net = n
 	}
 }

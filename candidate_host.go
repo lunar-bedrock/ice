@@ -11,8 +11,6 @@ import (
 // CandidateHost is a candidate of type host.
 type CandidateHost struct {
 	candidateBase
-
-	network string
 }
 
 // CandidateHostConfig is the config required to create a new CandidateHost.
@@ -24,31 +22,39 @@ type CandidateHostConfig struct {
 	Component         uint16
 	Priority          uint32
 	Foundation        string
-	TCPType           TCPType
+	Extensions        []CandidateExtension
 	IsLocationTracked bool
 }
 
 // NewCandidateHost creates a new host candidate.
 func NewCandidateHost(config *CandidateHostConfig) (*CandidateHost, error) {
+	networkType, err := determineNetworkType(config.Network, netip.IPv4Unspecified())
+	if err != nil {
+		return nil, err
+	}
+
 	candidateID := config.CandidateID
 
 	if candidateID == "" {
-		candidateID = globalCandidateIDGenerator.Generate()
+		candidateID = generateCandidateID()
 	}
 
 	candidateHost := &CandidateHost{
 		candidateBase: candidateBase{
 			id:                 candidateID,
+			networkType:        networkType,
 			address:            config.Address,
 			candidateType:      CandidateTypeHost,
 			component:          config.Component,
 			port:               config.Port,
-			tcpType:            config.TCPType,
 			foundationOverride: config.Foundation,
 			priorityOverride:   config.Priority,
 			isLocationTracked:  config.IsLocationTracked,
 		},
-		network: config.Network,
+	}
+
+	if err := candidateHost.SetExtensions(config.Extensions); err != nil {
+		return nil, err
 	}
 
 	if !strings.HasSuffix(config.Address, ".local") && !strings.HasSuffix(config.Address, ".invalid") {
@@ -60,22 +66,7 @@ func NewCandidateHost(config *CandidateHostConfig) (*CandidateHost, error) {
 		if err := candidateHost.setIPAddr(ipAddr); err != nil {
 			return nil, err
 		}
-	} else {
-		// Until mDNS candidate is resolved assume it is UDPv4
-		candidateHost.candidateBase.networkType = NetworkTypeUDP4
 	}
 
 	return candidateHost, nil
-}
-
-func (c *CandidateHost) setIPAddr(addr netip.Addr) error {
-	networkType, err := determineNetworkType(c.network, addr)
-	if err != nil {
-		return err
-	}
-
-	c.candidateBase.networkType = networkType
-	c.candidateBase.setResolvedAddr(createAddr(networkType, addr, c.port))
-
-	return nil
 }

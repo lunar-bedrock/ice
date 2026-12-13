@@ -8,12 +8,13 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/pion/logging"
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 )
 
 // ErrGetTransportAddress can't convert net.Addr to underlying type (UDPAddr or TCPAddr).
@@ -66,7 +67,11 @@ type TCPMuxParams struct {
 }
 
 // NewTCPMuxDefault creates a new instance of TCPMuxDefault.
-func NewTCPMuxDefault(params TCPMuxParams) *TCPMuxDefault {
+func NewTCPMuxDefault(params TCPMuxParams) (*TCPMuxDefault, error) {
+	if params.Listener == nil {
+		return nil, errNilTCPMuxParamsListener
+	}
+
 	if params.Logger == nil {
 		params.Logger = logging.NewDefaultLoggerFactory().NewLogger("ice")
 	}
@@ -92,7 +97,7 @@ func NewTCPMuxDefault(params TCPMuxParams) *TCPMuxDefault {
 		mux.start()
 	}()
 
-	return mux
+	return mux, nil
 }
 
 func (m *TCPMuxDefault) start() {
@@ -231,10 +236,8 @@ func (m *TCPMuxDefault) handleConn(conn net.Conn) { //nolint:cyclop
 	buf = buf[:n]
 
 	msg := &stun.Message{
-		Raw: make([]byte, len(buf)),
+		Raw: slices.Clone(buf),
 	}
-	// Explicitly copy raw buffer so Message can own the memory.
-	copy(msg.Raw, buf)
 	if err = msg.Decode(); err != nil {
 		m.closeAndLogError(conn)
 		m.params.Logger.Warnf("Failed to handle decode ICE from %s to %s: %v", conn.RemoteAddr(), conn.LocalAddr(), err)

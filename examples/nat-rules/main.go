@@ -20,7 +20,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pion/ice/v4"
+	"github.com/pion/ice/v5"
 	"github.com/pion/logging"
 )
 
@@ -302,15 +302,16 @@ func runScenario(ctx context.Context, sc scenario) error { //nolint:cyclop
 	printRules(sc.RewriteRules)
 
 	var opts []ice.AgentOption
+	var gatherOptions []ice.GatherOption
 
 	if len(sc.RewriteRules) > 0 {
 		opts = append(opts, ice.WithAddressRewriteRules(sc.RewriteRules...))
 	}
 	if len(sc.NetworkTypes) > 0 {
-		opts = append(opts, ice.WithNetworkTypes(sc.NetworkTypes))
+		gatherOptions = append(gatherOptions, ice.WithNetworkTypes(sc.NetworkTypes))
 	}
 	if len(sc.CandidateTypes) > 0 {
-		opts = append(opts, ice.WithCandidateTypes(sc.CandidateTypes))
+		gatherOptions = append(gatherOptions, ice.WithCandidateTypes(sc.CandidateTypes))
 	}
 
 	var tcpMux *ice.TCPMuxDefault
@@ -319,10 +320,14 @@ func runScenario(ctx context.Context, sc scenario) error { //nolint:cyclop
 		if err != nil {
 			return fmt.Errorf("scenario %s: tcp listen: %w", sc.Key, err)
 		}
-		tcpMux = ice.NewTCPMuxDefault(ice.TCPMuxParams{
+		tcpMux, err = ice.NewTCPMuxDefault(ice.TCPMuxParams{
 			Listener: listener,
 			Logger:   logging.NewDefaultLoggerFactory().NewLogger("nat-demo/tcp"),
 		})
+		if err != nil {
+			return fmt.Errorf("scenario %s: new tcp mux default: %w", sc.Key, err)
+		}
+
 		opts = append(opts, ice.WithTCPMux(tcpMux))
 		fmt.Printf("TCP mux listening on %s\n", listener.Addr())
 		defer func() {
@@ -332,7 +337,7 @@ func runScenario(ctx context.Context, sc scenario) error { //nolint:cyclop
 		}()
 	}
 
-	agent, err := ice.NewAgentWithOptions(opts...) //nolint:contextcheck
+	agent, err := ice.NewAgent(opts...) //nolint:contextcheck
 	if err != nil {
 		return fmt.Errorf("scenario %s: create agent: %w", sc.Key, err)
 	}
@@ -366,7 +371,7 @@ func runScenario(ctx context.Context, sc scenario) error { //nolint:cyclop
 		return fmt.Errorf("scenario %s: set candidate handler: %w", sc.Key, err)
 	}
 
-	if err := agent.GatherCandidates(); err != nil { //nolint:contextcheck
+	if err := agent.Gather(gatherOptions...); err != nil { //nolint:contextcheck
 		return fmt.Errorf("scenario %s: gather: %w", sc.Key, err)
 	}
 
@@ -392,19 +397,20 @@ func runScenario(ctx context.Context, sc scenario) error { //nolint:cyclop
 	return nil
 }
 
-func formatCandidate(c ice.Candidate) string {
-	network := c.NetworkType().String()
-	if c.NetworkType().IsTCP() && c.TCPType() != ice.TCPTypeUnspecified {
-		network = fmt.Sprintf("%s/%s", network, c.TCPType())
+func formatCandidate(candidate ice.Candidate) string {
+	network := candidate.NetworkType().String()
+	if tcpType, ok := candidate.GetExtension("tcptype"); candidate.NetworkType().IsTCP() && ok {
+		network = fmt.Sprintf("%s/%s", network, tcpType.Value)
 	}
 
 	rel := "none"
-	if relAddr := c.RelatedAddress(); relAddr != nil {
-		rel = fmt.Sprintf("%s:%d", relAddr.Address, relAddr.Port)
+	if address, ok := candidate.GetExtension("raddr"); ok {
+		port, _ := candidate.GetExtension("rport")
+		rel = fmt.Sprintf("%s:%s", address.Value, port.Value)
 	}
 
 	return fmt.Sprintf("%s via %s -> %s:%d (rel=%s priority=%d)",
-		c.Type(), network, c.Address(), c.Port(), rel, c.Priority())
+		candidate.Type(), network, candidate.Address(), candidate.Port(), rel, candidate.Priority())
 }
 
 func printRules(rules []ice.AddressRewriteRule) {
