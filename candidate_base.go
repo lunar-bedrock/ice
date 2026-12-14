@@ -688,6 +688,18 @@ func (c *candidateBase) canWriteTo(remote Candidate) bool {
 	return conn.dialAddr.Addr().Unmap().WithZone("") == target.Addr().Unmap().WithZone("")
 }
 
+// sharedSocket returns the mux socket this candidate reads with its alias siblings, or nil.
+func (c *candidateBase) sharedSocket() muxedPacketConn {
+	switch conn := c.conn.(type) {
+	case *sharedPacketConn:
+		return conn.underlying
+	case *sharedAddrPortConn:
+		return conn.underlying
+	default:
+		return nil
+	}
+}
+
 func (c *candidateBase) setResolvedAddr(addr net.Addr) {
 	c.resolvedAddr = addr
 	c.resolvedAddrPort = netAddrToAddrPort(addr)

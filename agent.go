@@ -34,6 +34,7 @@ import (
 type bindingRequest struct {
 	timestamp       time.Time
 	transactionID   [stun.TransactionIDSize]byte
+	local           Candidate
 	destination     netip.AddrPort
 	source          netip.AddrPort
 	networkType     NetworkType // Transport the request was sent over; destination alone omits it.
@@ -1648,6 +1649,7 @@ func (a *Agent) sendBindingRequest(msg *stun.Message, local, remote Candidate) {
 	a.pendingBindingRequests = append(a.pendingBindingRequests, bindingRequest{
 		timestamp:       time.Now(),
 		transactionID:   msg.TransactionID,
+		local:           local,
 		destination:     remote.addrPort(),
 		source:          local.addrPort(),
 		networkType:     remote.NetworkType(),
@@ -1718,6 +1720,29 @@ func (a *Agent) invalidatePendingBindingRequests(filterTime time.Time) {
 	if bindRequestsRemoved := initialSize - len(a.pendingBindingRequests); bindRequestsRemoved > 0 {
 		a.log.Tracef("Discarded %d binding requests because they expired", bindRequestsRemoved)
 	}
+}
+
+// requestSender returns the candidate that sent the pending request with this transaction ID when it
+// shares local's mux socket. Alias candidates read that socket in turn, so any of them may read the
+// response to a request one of them sent.
+func (a *Agent) requestSender(id [stun.TransactionIDSize]byte, local Candidate) Candidate {
+	socket := local.sharedSocket()
+	if socket == nil {
+		return local
+	}
+	for i := range a.pendingBindingRequests {
+		request := &a.pendingBindingRequests[i]
+		if request.transactionID != id {
+			continue
+		}
+		if request.local != nil && request.local != local && request.local.sharedSocket() == socket {
+			return request.local
+		}
+
+		break
+	}
+
+	return local
 }
 
 // handleInboundBindingResponse consumes a pending request only when the transaction and addresses match.
@@ -1795,6 +1820,10 @@ func (a *Agent) handleInbound(msg *stun.Message, local Candidate, remote netip.A
 		a.log.Tracef("Unhandled STUN from %s to %s class(%s) method(%s)", remote, local, msg.Type.Class, msg.Type.Method)
 
 		return
+	}
+
+	if msg.Type.Class == stun.ClassSuccessResponse || msg.Type.Class == stun.ClassErrorResponse {
+		local = a.requestSender(msg.TransactionID, local)
 	}
 
 	remoteCandidate := a.findRemoteCandidate(local.NetworkType(), remote)

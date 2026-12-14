@@ -4746,6 +4746,66 @@ func TestConsentRevocationIsPairScoped(t *testing.T) {
 	}))
 }
 
+func TestAliasCandidatesAcceptResponsesToEachOthersRequests(t *testing.T) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	mux, err := NewUDPMuxDefault(UDPMuxParams{UDPConn: conn})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, mux.Close()) }()
+
+	agent, err := NewAgent(WithMulticastDNSMode(MulticastDNSModeDisabled))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, agent.Close()) }()
+
+	sender := newHostLocal(t)
+	alias, err := NewCandidateHost(&CandidateHostConfig{
+		Network: "udp", Address: "203.0.113.7", Port: sender.Port(), Component: 1,
+	})
+	require.NoError(t, err)
+	other, err := NewCandidateHost(&CandidateHostConfig{
+		Network: "udp", Address: sender.Address(), Port: sender.Port() + 1, Component: 1,
+	})
+	require.NoError(t, err)
+	other.conn = &mockPacketConnWithCapture{}
+	for _, candidate := range []*CandidateHost{sender, alias} {
+		shared, connErr := mux.GetConn("ufrag", conn.LocalAddr())
+		require.NoError(t, connErr)
+		candidate.conn = shared
+		candidate.currAgent = agent
+	}
+	remote, err := NewCandidateHost(&CandidateHostConfig{
+		Network: "udp", Address: "127.0.0.1", Port: 9, Component: 1,
+	})
+	require.NoError(t, err)
+
+	var pair *CandidatePair
+	var pendingAfterOther, pendingAfterAlias int
+	var aliasPair *CandidatePair
+	require.NoError(t, agent.loop.Run(agent.loop, func(context.Context) {
+		agent.addRemoteCandidate(remote) //nolint:contextcheck
+		agent.remotePwd = "remote-password"
+		agent.setRole(true)
+		pair = agent.addPair(sender, remote)
+
+		request := stun.MustBuild(stun.BindingRequest, stun.TransactionID)
+		agent.sendBindingRequest(request, sender, remote)
+		success := stun.MustBuild(request, stun.BindingSuccess,
+			stun.NewShortTermIntegrity(agent.remotePwd), stun.Fingerprint)
+
+		agent.handleInbound(success, other, remote.addrPort()) //nolint:contextcheck
+		pendingAfterOther = len(agent.pendingBindingRequests)
+		agent.handleInbound(success, alias, remote.addrPort()) //nolint:contextcheck
+		pendingAfterAlias = len(agent.pendingBindingRequests)
+		aliasPair = agent.findPair(alias, remote)
+	}))
+
+	require.Equal(t, 1, pendingAfterOther, "a candidate on another socket cannot take the response")
+	require.Zero(t, pendingAfterAlias)
+	require.Equal(t, CandidatePairStateSucceeded, pair.state)
+	require.False(t, pair.LastResponseReceivedAt().IsZero(), "the response renews the sender's consent")
+	require.Nil(t, aliasPair)
+}
+
 func TestConsentExpirySurvivesStateChanges(t *testing.T) {
 	for _, scenario := range []string{"role conflict", "custom selection"} {
 		t.Run(scenario, func(t *testing.T) {
