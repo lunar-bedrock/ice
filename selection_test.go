@@ -1955,28 +1955,140 @@ func TestControllingSelector_ChecksOtherPairsUntilNominationIsAnswered(t *testin
 		return last
 	}
 
-	t.Run("a better pair takes over", func(t *testing.T) {
-		agent, sel, packets, srflxPair, hostPair := setup(t, newHostRemote(t))
+	answer := func(sel *controllingSelector, request *stun.Message, pair *CandidatePair) {
+		pair.Remote.seen(false)
+		sel.HandleSuccessResponse(request, pair.Local, pair.Remote, pair.Remote.addrPort())
+	}
+
+	takeOver := func(t *testing.T, sel *controllingSelector, packets *mockPacketConnWithCapture,
+		srflxPair, hostPair *CandidatePair,
+	) (oldNomination, newNomination *stun.Message) {
+		t.Helper()
 		sel.ContactCandidates()
 		require.Same(t, srflxPair, sel.nominatedPair)
-		oldNomination := sentTo(t, packets, srflxPair.Remote)
-		require.True(t, oldNomination.Contains(stun.AttrUseCandidate))
+		require.True(t, sentTo(t, packets, srflxPair.Remote).Contains(stun.AttrUseCandidate))
 
 		sel.ContactCandidates()
 		check := sentTo(t, packets, hostPair.Remote)
 		require.NotNil(t, check, "the other pair must still be checked")
-		sel.HandleSuccessResponse(check, hostPair.Local, hostPair.Remote, hostPair.Remote.addrPort())
+		answer(sel, check, hostPair)
 
 		sel.ContactCandidates()
 		require.Same(t, hostPair, sel.nominatedPair)
-		nomination := sentTo(t, packets, hostPair.Remote)
-		require.True(t, nomination.Contains(stun.AttrUseCandidate))
+		sentAddrs, sentPackets := packets.sentAddrs, packets.sentPackets
+		oldNomination = sentTo(t, packets, srflxPair.Remote)
+		require.NotNil(t, oldNomination, "the replaced pair must stay nominated until one is answered")
+		require.True(t, oldNomination.Contains(stun.AttrUseCandidate))
+		packets.sentAddrs, packets.sentPackets = sentAddrs, sentPackets
+		newNomination = sentTo(t, packets, hostPair.Remote)
+		require.True(t, newNomination.Contains(stun.AttrUseCandidate))
 
-		sel.HandleSuccessResponse(oldNomination, srflxPair.Local, srflxPair.Remote, srflxPair.Remote.addrPort())
-		require.Nil(t, agent.getSelectedPair(), "a late answer must not undo the newer nomination")
+		return oldNomination, newNomination
+	}
 
-		sel.HandleSuccessResponse(nomination, hostPair.Local, hostPair.Remote, hostPair.Remote.addrPort())
+	t.Run("a better pair takes over", func(t *testing.T) {
+		agent, sel, packets, srflxPair, hostPair := setup(t, newHostRemote(t))
+		_, nomination := takeOver(t, sel, packets, srflxPair, hostPair)
+
+		answer(sel, nomination, hostPair)
 		require.Same(t, hostPair, agent.getSelectedPair())
+	})
+
+	t.Run("the replaced pair is used when the better one dies", func(t *testing.T) {
+		agent, sel, packets, srflxPair, hostPair := setup(t, newHostRemote(t))
+		oldNomination, _ := takeOver(t, sel, packets, srflxPair, hostPair)
+
+		answer(sel, oldNomination, srflxPair)
+		require.Same(t, srflxPair, agent.getSelectedPair())
+	})
+
+	t.Run("the better pair is used when it answers second", func(t *testing.T) {
+		agent, sel, packets, srflxPair, hostPair := setup(t, newHostRemote(t))
+		oldNomination, nomination := takeOver(t, sel, packets, srflxPair, hostPair)
+
+		answer(sel, oldNomination, srflxPair)
+		answer(sel, nomination, hostPair)
+		require.Same(t, hostPair, agent.getSelectedPair())
+	})
+
+	t.Run("an ICE-lite peer that gets the nominations out of order follows", func(t *testing.T) {
+		agent, sel, packets, srflxPair, hostPair := setup(t, newHostRemote(t))
+		oldNomination, nomination := takeOver(t, sel, packets, srflxPair, hostPair)
+
+		peer, err := NewAgent(WithMulticastDNSMode(MulticastDNSModeDisabled), WithICELite(true))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, peer.Close()) }()
+		peer.setSelector()
+		peerLocal := newHostLocal(t)
+		peerLocal.conn = &mockPacketConnWithCapture{}
+		peerSrflxPair := peer.addPair(peerLocal, newSrflxRemote(t))
+		peerHostPair := peer.addPair(peerLocal, newHostRemote(t))
+		deliver := func(request *stun.Message, pair *CandidatePair) {
+			peer.getSelector().HandleBindingRequest(request, pair.Local, pair.Remote)
+			require.Same(t, pair, peer.getSelectedPair())
+		}
+
+		deliver(nomination, peerHostPair)
+		answer(sel, nomination, hostPair)
+		deliver(oldNomination, peerSrflxPair)
+
+		sel.ContactCandidates()
+		deliver(sentTo(t, packets, hostPair.Remote), peerHostPair)
+
+		deliver(oldNomination, peerSrflxPair)
+		answer(sel, oldNomination, srflxPair)
+		require.Same(t, hostPair, agent.getSelectedPair(), "a late answer must not undo the newer nomination")
+		lastNomination := sentTo(t, packets, hostPair.Remote)
+		require.NotNil(t, lastNomination, "a late answer must repeat the newer nomination")
+		deliver(lastNomination, peerHostPair)
+
+		agent.pendingBindingRequests = nil
+		sel.ContactCandidates()
+		require.False(t, sentTo(t, packets, hostPair.Remote).Contains(stun.AttrUseCandidate),
+			"keepalives must not nominate once every nomination is settled")
+	})
+
+	t.Run("an explicit choice ends it", func(t *testing.T) {
+		for name, choose := range map[string]func(*Agent, *controllingSelector, *mockPacketConnWithCapture, *CandidatePair){
+			"binding request handler": func(
+				agent *Agent, sel *controllingSelector, _ *mockPacketConnWithCapture, pair *CandidatePair,
+			) {
+				agent.userBindingRequestHandler = func(*stun.Message, Candidate, Candidate, *CandidatePair) bool { return true }
+				sel.HandleBindingRequest(stun.MustBuild(stun.BindingRequest, stun.TransactionID), pair.Local, pair.Remote)
+			},
+			"renomination": func(
+				agent *Agent, sel *controllingSelector, packets *mockPacketConnWithCapture, pair *CandidatePair,
+			) {
+				require.NoError(t, agent.sendNominationRequest(pair, 1))
+				answer(sel, sentTo(t, packets, pair.Remote), pair)
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				agent, sel, packets, srflxPair, hostPair := setup(t, newHostRemote(t))
+				agent.enableRenomination = true
+				_, nomination := takeOver(t, sel, packets, srflxPair, hostPair)
+
+				choose(agent, sel, packets, srflxPair)
+				require.Same(t, srflxPair, agent.getSelectedPair())
+				answer(sel, nomination, hostPair)
+				require.Same(t, srflxPair, agent.getSelectedPair())
+			})
+		}
+
+		t.Run("renomination still in flight", func(t *testing.T) {
+			agent, sel, packets, srflxPair, hostPair := setup(t, newHostRemote(t))
+			agent.enableRenomination = true
+			agent.nominationValueGenerator = func() uint32 { return 1 }
+			_, nomination := takeOver(t, sel, packets, srflxPair, hostPair)
+			answer(sel, nomination, hostPair)
+
+			require.NoError(t, agent.RenominateCandidate(srflxPair.Local, srflxPair.Remote))
+			require.NoError(t, agent.renominateCandidate(sel.PendingNomination()))
+			sentTo(t, packets, srflxPair.Remote)
+			sel.ContactCandidates()
+			require.False(t, sentTo(t, packets, hostPair.Remote).Contains(stun.AttrUseCandidate),
+				"a keepalive must not pull the peer back from the renominated pair")
+		})
 	})
 
 	t.Run("a pair still in its acceptance wait does not", func(t *testing.T) {

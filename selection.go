@@ -5,6 +5,7 @@ package ice
 
 import (
 	"net/netip"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -74,7 +75,11 @@ func (s *controllingSelector) ContactCandidates() {
 	case s.agent.getSelectedPair() != nil:
 		if s.agent.validateSelectedPair() {
 			s.log.Trace("Checking keepalive")
-			s.agent.checkKeepalive()
+			if s.hasUnansweredNomination() {
+				s.nominatePair(s.agent.getSelectedPair())
+			} else {
+				s.agent.checkKeepalive()
+			}
 
 			// If automatic renomination is enabled, continuously ping all candidate pairs
 			// to keep them tested with fresh RTT measurements for switching decisions
@@ -85,19 +90,26 @@ func (s *controllingSelector) ContactCandidates() {
 			s.checkForAutomaticRenomination()
 		}
 	default:
-		// Until the peer answers a nomination, its path can still die, so keep checking the other
-		// pairs and let a better one take over.
 		p := s.agent.getBestValidCandidatePair()
+		for _, pair := range s.agent.checklist {
+			if pair != p && pair.nominated && pair.state == CandidatePairStateSucceeded {
+				s.nominatePair(pair)
+			}
+		}
 		if p != nil && s.isNominatable(p.Local) && s.isNominatable(p.Remote) {
 			s.log.Tracef("Nominatable pair found, nominating (%s, %s)", p.Local, p.Remote)
 			p.nominated = true
 			s.nominatedPair = p
-		}
-		if s.nominatedPair != nil {
-			s.nominatePair(s.nominatedPair)
+			s.nominatePair(p)
 		}
 		s.agent.pingAllCandidates()
 	}
+}
+
+func (s *controllingSelector) hasUnansweredNomination() bool {
+	return s.nominatedPair != nil && slices.ContainsFunc(s.agent.pendingBindingRequests, func(request bindingRequest) bool {
+		return request.isUseCandidate
+	})
 }
 
 func (s *controllingSelector) nominatePair(pair *CandidatePair) {
@@ -151,24 +163,28 @@ func (s *controllingSelector) HandleBindingRequest(message *stun.Message, local,
 				pair.Local,
 				pair.Remote,
 			)
+			pair.nominated = true
 			s.nominatedPair = pair
 			s.nominatePair(pair)
 		}
 	}
 
-	s.agent.handleBindingRequestWithCustomHandler(message, local, remote, pair)
+	if s.agent.handleBindingRequestWithCustomHandler(message, local, remote, pair) {
+		s.nominatedPair = nil
+	}
 }
 
 func (a *Agent) handleBindingRequestWithCustomHandler(
 	message *stun.Message,
 	local, remote Candidate,
 	pair *CandidatePair,
-) {
+) bool {
 	if a.userBindingRequestHandler == nil {
-		return
+		return false
 	}
 
-	if shouldSwitch := a.userBindingRequestHandler(message, local, remote, pair); shouldSwitch {
+	shouldSwitch := a.userBindingRequestHandler(message, local, remote, pair)
+	if shouldSwitch {
 		if a.lite {
 			// Lite agents do not send triggered checks, so a handler-approved
 			// custom selection must put the pair in the valid list directly.
@@ -176,6 +192,8 @@ func (a *Agent) handleBindingRequestWithCustomHandler(
 		}
 		a.setSelectedPair(pair)
 	}
+
+	return shouldSwitch
 }
 
 func (s *controllingSelector) HandleSuccessResponse(
@@ -212,13 +230,19 @@ func (s *controllingSelector) HandleSuccessResponse(
 		if pendingRequest.nominationValue != nil {
 			if s.lastNomination == nil || *pendingRequest.nominationValue > *s.lastNomination {
 				s.lastNomination = pendingRequest.nominationValue
+				s.nominatedPair = nil
 				s.log.Infof("Renomination success response received for pair %s (nomination value: %d), switching to this pair",
 					pair, *pendingRequest.nominationValue)
 				s.agent.setSelectedPair(pair)
 			}
-		} else if selectedPair == nil && pair == s.nominatedPair {
-			// A late answer for a pair that was replaced must not undo the newer nomination.
+		} else if selectedPair == nil {
 			s.agent.setSelectedPair(pair)
+		} else if s.nominatedPair != nil && pair != selectedPair {
+			if pair == s.nominatedPair {
+				s.agent.setSelectedPair(pair)
+			}
+			// An ICE-lite peer uses the nomination it received last, which may be the other pair's.
+			s.nominatePair(s.agent.getSelectedPair())
 		}
 	}
 

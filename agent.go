@@ -2234,6 +2234,11 @@ func (a *Agent) renominateCandidate(slot *atomic.Pointer[pendingNomination]) err
 		return nil
 	}
 
+	// An explicit choice ends the initial nomination.
+	if s, ok := a.getSelector().(*controllingSelector); ok && a.getSelectedPair() != nil {
+		s.nominatedPair = nil
+	}
+
 	// Send nomination with custom attribute
 	return a.sendNominationRequest(pair, a.getNominationValue())
 }
