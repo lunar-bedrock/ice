@@ -84,17 +84,17 @@ func (s *controllingSelector) ContactCandidates() {
 
 			s.checkForAutomaticRenomination()
 		}
-	case s.nominatedPair != nil:
-		s.nominatePair(s.nominatedPair)
 	default:
+		// Until the peer answers a nomination, its path can still die, so keep checking the other
+		// pairs and let a better one take over.
 		p := s.agent.getBestValidCandidatePair()
 		if p != nil && s.isNominatable(p.Local) && s.isNominatable(p.Remote) {
 			s.log.Tracef("Nominatable pair found, nominating (%s, %s)", p.Local, p.Remote)
 			p.nominated = true
 			s.nominatedPair = p
-			s.nominatePair(p)
-
-			return
+		}
+		if s.nominatedPair != nil {
+			s.nominatePair(s.nominatedPair)
 		}
 		s.agent.pingAllCandidates()
 	}
@@ -216,7 +216,8 @@ func (s *controllingSelector) HandleSuccessResponse(
 					pair, *pendingRequest.nominationValue)
 				s.agent.setSelectedPair(pair)
 			}
-		} else if selectedPair == nil {
+		} else if selectedPair == nil && pair == s.nominatedPair {
+			// A late answer for a pair that was replaced must not undo the newer nomination.
 			s.agent.setSelectedPair(pair)
 		}
 	}

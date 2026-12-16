@@ -1912,3 +1912,85 @@ func TestBindingRequestPriorityAttr(t *testing.T) {
 		}
 	})
 }
+
+// TestControllingSelector_ChecksOtherPairsUntilNominationIsAnswered covers a nominated path that dies
+// before the peer answers: the agent must still find and use another one.
+func TestControllingSelector_ChecksOtherPairsUntilNominationIsAnswered(t *testing.T) {
+	defer test.CheckRoutines(t)()
+
+	setup := func(t *testing.T, better Candidate) (
+		*Agent, *controllingSelector, *mockPacketConnWithCapture, *CandidatePair, *CandidatePair,
+	) {
+		t.Helper()
+		agent, err := NewAgent(WithMulticastDNSMode(MulticastDNSModeDisabled), WithSrflxAcceptanceMinWait(0),
+			WithPrflxAcceptanceMinWait(time.Hour))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, agent.Close()) })
+
+		packets := &mockPacketConnWithCapture{}
+		local := newHostLocal(t)
+		local.conn = packets
+		sel := &controllingSelector{agent: agent, log: agent.log}
+		agent.selector = sel
+		sel.Start()
+
+		srflxPair := agent.addPair(local, newSrflxRemote(t))
+		srflxPair.state = CandidatePairStateSucceeded
+		betterPair := agent.addPair(local, better)
+		require.Greater(t, betterPair.priority(), srflxPair.priority())
+
+		return agent, sel, packets, srflxPair, betterPair
+	}
+
+	sentTo := func(t *testing.T, packets *mockPacketConnWithCapture, remote Candidate) (last *stun.Message) {
+		t.Helper()
+		for i, addr := range packets.sentAddrs {
+			if addr.String() == remote.addrPort().String() {
+				last = &stun.Message{Raw: packets.sentPackets[i]}
+				require.NoError(t, last.Decode())
+			}
+		}
+		packets.sentAddrs, packets.sentPackets = nil, nil
+
+		return last
+	}
+
+	t.Run("a better pair takes over", func(t *testing.T) {
+		agent, sel, packets, srflxPair, hostPair := setup(t, newHostRemote(t))
+		sel.ContactCandidates()
+		require.Same(t, srflxPair, sel.nominatedPair)
+		oldNomination := sentTo(t, packets, srflxPair.Remote)
+		require.True(t, oldNomination.Contains(stun.AttrUseCandidate))
+
+		sel.ContactCandidates()
+		check := sentTo(t, packets, hostPair.Remote)
+		require.NotNil(t, check, "the other pair must still be checked")
+		sel.HandleSuccessResponse(check, hostPair.Local, hostPair.Remote, hostPair.Remote.addrPort())
+
+		sel.ContactCandidates()
+		require.Same(t, hostPair, sel.nominatedPair)
+		nomination := sentTo(t, packets, hostPair.Remote)
+		require.True(t, nomination.Contains(stun.AttrUseCandidate))
+
+		sel.HandleSuccessResponse(oldNomination, srflxPair.Local, srflxPair.Remote, srflxPair.Remote.addrPort())
+		require.Nil(t, agent.getSelectedPair(), "a late answer must not undo the newer nomination")
+
+		sel.HandleSuccessResponse(nomination, hostPair.Local, hostPair.Remote, hostPair.Remote.addrPort())
+		require.Same(t, hostPair, agent.getSelectedPair())
+	})
+
+	t.Run("a pair still in its acceptance wait does not", func(t *testing.T) {
+		agent, sel, packets, srflxPair, prflxPair := setup(t, newPrflxRemote(t))
+		sel.ContactCandidates()
+		prflxPair.state = CandidatePairStateSucceeded
+		sentTo(t, packets, srflxPair.Remote)
+
+		sel.ContactCandidates()
+		require.Same(t, srflxPair, sel.nominatedPair)
+		nomination := sentTo(t, packets, srflxPair.Remote)
+		require.True(t, nomination.Contains(stun.AttrUseCandidate))
+
+		sel.HandleSuccessResponse(nomination, srflxPair.Local, srflxPair.Remote, srflxPair.Remote.addrPort())
+		require.Same(t, srflxPair, agent.getSelectedPair())
+	})
+}
