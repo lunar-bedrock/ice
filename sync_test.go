@@ -417,6 +417,37 @@ func TestAgentCloseClearsSharedUDPMuxAbortDeadlineForOtherAgent(t *testing.T) { 
 	})
 }
 
+// newNominationPeer attaches a peer to a virtual LAN with mDNS disabled.
+func newNominationPeer(t *testing.T, router *vnet.Router, ips []string, opts ...AgentOption) *Agent {
+	t.Helper()
+	network, err := vnet.NewNet(&vnet.NetConfig{StaticIPs: ips})
+	require.NoError(t, err)
+	require.NoError(t, router.AddNet(network))
+	peer, err := NewAgent(append(opts, WithNet(network), WithMulticastDNSMode(MulticastDNSModeDisabled))...)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, peer.Close()) })
+
+	return peer
+}
+
+// Start both peers after all trickled candidates have reached the checklists.
+func startNominationChecks(t *testing.T, dialer, listener *Agent) {
+	t.Helper()
+	opts := []GatherOption{WithNetworkTypes([]NetworkType{NetworkTypeUDP4}), WithCandidateTypes([]CandidateType{CandidateTypeHost})}
+	gatherAndExchangeCandidates(t, dialer, listener, opts, opts)
+	synctest.Wait()
+
+	dialerUfrag, dialerPwd, err := dialer.GetLocalUserCredentials()
+	require.NoError(t, err)
+	listenerUfrag, listenerPwd, err := listener.GetLocalUserCredentials()
+	require.NoError(t, err)
+	_, err = listener.StartAccept(dialerUfrag, dialerPwd)
+	require.NoError(t, err)
+	_, err = dialer.StartDial(listenerUfrag, listenerPwd)
+	require.NoError(t, err)
+	synctest.Wait()
+}
+
 // A single host pair needs one ordinary check and one nomination, even without peer checks.
 func TestHostNominationLatency(t *testing.T) {
 	for _, tc := range []struct {
@@ -438,18 +469,8 @@ func TestHostNominationLatency(t *testing.T) {
 					CIDR: "192.0.2.0/24", MinDelay: tc.rtt / 2, LoggerFactory: logging.NewDefaultLoggerFactory(),
 				})
 				require.NoError(t, err)
-				newPeer := func(ip string, lite bool) *Agent {
-					network, netErr := vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{ip}})
-					require.NoError(t, netErr)
-					require.NoError(t, router.AddNet(network))
-					peer, agentErr := NewAgent(WithNet(network), WithMulticastDNSMode(MulticastDNSModeDisabled), WithICELite(lite))
-					require.NoError(t, agentErr)
-					t.Cleanup(func() { require.NoError(t, peer.Close()) })
-
-					return peer
-				}
-				dialer := newPeer("192.0.2.1", false)
-				listener := newPeer("192.0.2.2", tc.lite)
+				dialer := newNominationPeer(t, router, []string{udpMuxTestPeerIP})
+				listener := newNominationPeer(t, router, []string{udpMuxTestIP1}, WithICELite(tc.lite))
 				want := 2 * tc.rtt
 				if tc.dropFirstNomination {
 					want = defaultCheckInterval + tc.rtt
@@ -468,21 +489,11 @@ func TestHostNominationLatency(t *testing.T) {
 				require.NoError(t, router.Start())
 				defer func() { require.NoError(t, router.Stop()) }()
 
-				opts := []GatherOption{WithNetworkTypes([]NetworkType{NetworkTypeUDP4}), WithCandidateTypes([]CandidateType{CandidateTypeHost})}
-				gatherAndExchangeCandidates(t, dialer, listener, opts, opts)
-				synctest.Wait() // Finish adding candidates before either side starts checking.
-
-				dialerUfrag, dialerPwd, err := dialer.GetLocalUserCredentials()
-				require.NoError(t, err)
-				listenerUfrag, listenerPwd, err := listener.GetLocalUserCredentials()
-				require.NoError(t, err)
 				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 				defer cancel()
 				start := time.Now()
-				_, err = listener.StartAccept(dialerUfrag, dialerPwd)
-				require.NoError(t, err)
-				_, err = dialer.Dial(ctx, listenerUfrag, listenerPwd)
-				require.NoError(t, err)
+				startNominationChecks(t, dialer, listener)
+				require.NoError(t, dialer.AwaitConnect(ctx))
 				require.NoError(t, listener.AwaitConnect(ctx))
 				require.Equal(t, want, time.Since(start))
 				stats := listener.GetCandidatePairsStats()
@@ -494,55 +505,106 @@ func TestHostNominationLatency(t *testing.T) {
 	}
 }
 
+// An ordinary success must not override an explicit nomination whose reply is in flight.
+func TestNominationDuringExplicitRenomination(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		router, err := vnet.NewRouter(&vnet.RouterConfig{
+			CIDR: "192.0.2.0/24", MinDelay: 15 * time.Millisecond, LoggerFactory: logging.NewDefaultLoggerFactory(),
+		})
+		require.NoError(t, err)
+		dialer := newNominationPeer(t, router, []string{udpMuxTestPeerIP}, WithRenomination(DefaultNominationValueGenerator()))
+		listener := newNominationPeer(t, router, []string{udpMuxTestIP1, udpMuxTestIP2}, WithICELite(true))
+		require.NoError(t, router.Start())
+		defer func() { require.NoError(t, router.Stop()) }()
+		startNominationChecks(t, dialer, listener)
+
+		local, err := dialer.GetLocalCandidates()
+		require.NoError(t, err)
+		require.Len(t, local, 1)
+		remotes, err := dialer.GetRemoteCandidates()
+		require.NoError(t, err)
+		require.Len(t, remotes, 2)
+		low, high := remotes[0], remotes[1]
+		if low.Priority() > high.Priority() {
+			low, high = high, low
+		}
+		require.Less(t, low.Priority(), high.Priority())
+
+		<-time.After(10 * time.Millisecond)
+		require.NoError(t, dialer.RenominateCandidate(local[0], low))
+		<-time.After(35 * time.Second)
+		synctest.Wait()
+		outgoing, err := dialer.GetSelectedCandidatePair()
+		require.NoError(t, err)
+		incoming, err := listener.GetSelectedCandidatePair()
+		require.NoError(t, err)
+		require.NotNil(t, outgoing)
+		require.NotNil(t, incoming)
+		require.Equal(t, low.Address(), outgoing.Remote.Address())
+		require.Equal(t, low.Address(), incoming.Local.Address())
+	})
+}
+
+// newNominationRoutes starts a dialer with two answer-only endpoints, lower priority first.
+func newNominationRoutes(t *testing.T) (*Agent, net.PacketConn, net.PacketConn) {
+	t.Helper()
+	peers, network, stop := newUDPMuxTestVNet(t, udpMuxTestIP1, udpMuxTestIP2)
+	t.Cleanup(stop)
+	dialer, err := NewAgent(WithNet(network), WithMulticastDNSMode(MulticastDNSModeDisabled))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, dialer.Close()) })
+	gatherAndCollectCandidates(t, dialer, WithNetworkTypes([]NetworkType{NetworkTypeUDP4}), WithCandidateTypes([]CandidateType{CandidateTypeHost}))
+
+	addRoute := func(ip string, priority uint32) net.PacketConn {
+		addr := &net.UDPAddr{IP: net.ParseIP(ip), Port: 1234}
+		remote := mustCandidateHost(t, &CandidateHostConfig{
+			Network: udp4, Address: ip, Port: addr.Port, Component: ComponentRTP, Priority: priority,
+		})
+		conn, err := peers.ListenPacket(udp4, addr.String())
+		require.NoError(t, err)
+		require.NoError(t, dialer.AddRemoteCandidate(remote))
+
+		return conn
+	}
+	low := addRoute(udpMuxTestIP1, 100)
+	high := addRoute(udpMuxTestIP2, 200)
+	t.Cleanup(func() { require.NoError(t, high.Close()) })
+	synctest.Wait()
+	_, dialErr := dialer.StartDial(testRemoteUfrag, testRemotePwd)
+	require.NoError(t, dialErr)
+
+	return dialer, low, high
+}
+
+// readRouteCheck returns a reply that the test delivers at the desired virtual time.
+func readRouteCheck(t *testing.T, conn net.PacketConn, nomination bool) func() {
+	t.Helper()
+	buf := make([]byte, receiveMTU)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Millisecond)))
+	n, addr, err := conn.ReadFrom(buf)
+	require.NoError(t, err)
+	req := &stun.Message{Raw: buf[:n]}
+	require.NoError(t, req.Decode())
+	require.Equal(t, nomination, req.Contains(stun.AttrUseCandidate))
+
+	return func() {
+		t.Helper()
+		resp := stun.MustBuild(req, stun.BindingSuccess, stun.NewShortTermIntegrity(testRemotePwd), stun.Fingerprint)
+		_, writeErr := conn.WriteTo(resp.Raw, addr)
+		require.NoError(t, writeErr)
+		synctest.Wait()
+	}
+}
+
 // A fast but short-lived route must not preempt a higher-priority check in flight.
 func TestNominationWaitsForBetterRoute(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		peers, network, stop := newUDPMuxTestVNet(t, udpMuxTestIP1, udpMuxTestIP2)
-		defer stop()
-		dialer, err := NewAgent(WithNet(network), WithMulticastDNSMode(MulticastDNSModeDisabled))
-		require.NoError(t, err)
-		defer func() { require.NoError(t, dialer.Close()) }()
-		gatherAndCollectCandidates(t, dialer, WithNetworkTypes([]NetworkType{NetworkTypeUDP4}), WithCandidateTypes([]CandidateType{CandidateTypeHost}))
-
-		addRoute := func(ip string, priority uint32) net.PacketConn {
-			remote := mustCandidateHost(t, &CandidateHostConfig{
-				Network: udp4, Address: ip, Port: 1234, Component: ComponentRTP, Priority: priority,
-			})
-			conn, err := peers.ListenPacket(udp4, remote.addr().String())
-			require.NoError(t, err)
-			require.NoError(t, dialer.AddRemoteCandidate(remote))
-
-			return conn
-		}
-		low := addRoute(udpMuxTestIP1, 100)
-		high := addRoute(udpMuxTestIP2, 200)
-		defer func() { require.NoError(t, high.Close()) }()
-		synctest.Wait()
-		_, dialErr := dialer.StartDial(testRemoteUfrag, testRemotePwd)
-		require.NoError(t, dialErr)
-
-		answer := func(conn net.PacketConn, nomination bool) {
-			t.Helper()
-			buf := make([]byte, receiveMTU)
-			require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Millisecond)))
-			n, addr, err := conn.ReadFrom(buf)
-			require.NoError(t, err)
-			req := &stun.Message{Raw: buf[:n]}
-			require.NoError(t, req.Decode())
-			require.Equal(t, nomination, req.Contains(stun.AttrUseCandidate))
-			if nomination {
-				<-time.After(100 * time.Millisecond)
-				synctest.Wait() // Process the check tick before delivering the reply.
-			}
-			resp := stun.MustBuild(req, stun.BindingSuccess, stun.NewShortTermIntegrity(testRemotePwd), stun.Fingerprint)
-			_, err = conn.WriteTo(resp.Raw, addr)
-			require.NoError(t, err)
-			synctest.Wait()
-		}
-
+		dialer, low, high := newNominationRoutes(t)
 		start := time.Now()
+		answerLow := readRouteCheck(t, low, false)
+		answerHigh := readRouteCheck(t, high, false)
 		<-time.After(30 * time.Millisecond)
-		answer(low, false)
+		answerLow()
 		<-time.After(5 * time.Millisecond)
 		require.NoError(t, low.Close())
 		stats := dialer.GetCandidatePairsStats()
@@ -552,17 +614,77 @@ func TestNominationWaitsForBetterRoute(t *testing.T) {
 		}
 
 		<-time.After(65 * time.Millisecond)
-		answer(high, false)
-		answer(high, true)
+		answerHigh()
+		ack := readRouteCheck(t, high, true)
+		<-time.After(100 * time.Millisecond)
+		synctest.Wait() // Process the check tick before delivering the reply.
+		ack()
 		require.Equal(t, 200*time.Millisecond, time.Since(start))
 		stats = dialer.GetCandidatePairsStats()
 		require.Len(t, stats, 2)
 		require.Equal(t, uint64(3), stats[0].RequestsSent+stats[1].RequestsSent)
-		selected, pairErr := dialer.GetSelectedCandidatePair()
-		require.NoError(t, pairErr)
+		selected, err := dialer.GetSelectedCandidatePair()
+		require.NoError(t, err)
 		require.NotNil(t, selected)
 		require.Equal(t, udpMuxTestIP2, selected.Remote.Address())
 	})
+}
+
+// A failed pair can still answer its last check while a lower-priority route recovers.
+func TestNominationAfterCheckLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		highReplies bool
+	}{
+		{"better route replies late", true},
+		{"better route stays silent", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				dialer, low, high := newNominationRoutes(t)
+				<-time.After((defaultMaxBindingRequests + 1) * defaultCheckInterval)
+				synctest.Wait()
+				stats := dialer.GetCandidatePairsStats()
+				require.Len(t, stats, 2)
+				for _, pair := range stats {
+					require.Equal(t, CandidatePairStateFailed, pair.State)
+					require.Equal(t, uint64(defaultMaxBindingRequests+1), pair.RequestsSent)
+				}
+				for range defaultMaxBindingRequests {
+					readRouteCheck(t, low, false)
+					readRouteCheck(t, high, false)
+				}
+				answerLow := readRouteCheck(t, low, false)
+				answerHigh := readRouteCheck(t, high, false)
+				<-time.After(30 * time.Millisecond)
+				answerLow()
+				<-time.After(5 * time.Millisecond)
+				for _, pair := range dialer.GetCandidatePairsStats() {
+					require.Equal(t, uint64(defaultMaxBindingRequests+1), pair.RequestsSent, "premature nomination")
+				}
+				route, want := low, udpMuxTestIP1
+				if tc.highReplies {
+					require.NoError(t, low.Close())
+					route, want = high, udpMuxTestIP2
+				} else {
+					defer func() { require.NoError(t, low.Close()) }()
+				}
+
+				<-time.After(65 * time.Millisecond)
+				if tc.highReplies {
+					answerHigh()
+				}
+				<-time.After(100 * time.Millisecond)
+				synctest.Wait()
+				ack := readRouteCheck(t, route, true)
+				ack()
+				selected, err := dialer.GetSelectedCandidatePair()
+				require.NoError(t, err)
+				require.NotNil(t, selected)
+				require.Equal(t, want, selected.Remote.Address())
+			})
+		})
+	}
 }
 
 // An early success stays eligible for the periodic fallback once both waits expire.

@@ -33,6 +33,7 @@ import (
 
 type bindingRequest struct {
 	timestamp       time.Time
+	pairID          uint64 // Stable across peer-reflexive candidate replacement.
 	transactionID   [stun.TransactionIDSize]byte
 	destination     netip.AddrPort
 	source          netip.AddrPort
@@ -1646,7 +1647,7 @@ func (a *Agent) sendBindingRequest(msg *stun.Message, local, remote Candidate) {
 		return
 	}
 	a.invalidatePendingBindingRequests(time.Now())
-	a.pendingBindingRequests = append(a.pendingBindingRequests, bindingRequest{
+	req := bindingRequest{
 		timestamp:       time.Now(),
 		transactionID:   msg.TransactionID,
 		destination:     remote.addrPort(),
@@ -1656,13 +1657,15 @@ func (a *Agent) sendBindingRequest(msg *stun.Message, local, remote Candidate) {
 		isControlling:   msg.Contains(stun.AttrICEControlling),
 		isUseCandidate:  msg.Contains(stun.AttrUseCandidate),
 		nominationValue: nominationValue,
-	})
+	}
 
 	if pair != nil {
+		req.pairID = pair.id
 		pair.UpdateRequestSent()
 	} else {
 		a.log.Warnf("Failed to find pair for add binding request from %s to %s", local, remote)
 	}
+	a.pendingBindingRequests = append(a.pendingBindingRequests, req)
 	a.sendSTUN(msg, local, remote)
 }
 

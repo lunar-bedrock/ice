@@ -88,7 +88,7 @@ func (s *controllingSelector) ContactCandidates() {
 		s.retryNomination()
 	default:
 		p := s.agent.getBestValidCandidatePair()
-		if p != nil && s.isNominatable(p.Local) && s.isNominatable(p.Remote) {
+		if p != nil && s.canNominate(p, false) {
 			s.log.Tracef("Nominatable pair found, nominating (%s, %s)", p.Local, p.Remote)
 			p.nominated = true
 			s.nominatedPair = p
@@ -104,7 +104,7 @@ func (s *controllingSelector) ContactCandidates() {
 func (s *controllingSelector) retryNomination() {
 	pair := s.nominatedPair
 	elapsed := time.Since(pair.LastRequestSentAt())
-	if elapsed >= s.agent.checkInterval || elapsed.Seconds() > pair.CurrentRoundTripTime() {
+	if (s.agent.checkInterval > 0 && elapsed >= s.agent.checkInterval) || elapsed.Seconds() > pair.CurrentRoundTripTime() {
 		s.nominatePair(pair)
 	}
 }
@@ -154,6 +154,32 @@ func (s *controllingSelector) HandleBindingRequest(message *stun.Message, local,
 	s.agent.handleBindingRequestWithCustomHandler(message, local, remote, pair)
 }
 
+// Explicit nominations take precedence from enqueue through response or expiry.
+func (s *controllingSelector) canNominate(pair *CandidatePair, immediate bool) bool {
+	if !s.isNominatable(pair.Local) || !s.isNominatable(pair.Remote) || s.pendingNomination.Load() != nil {
+		return false
+	}
+
+	now := time.Now()
+	for i := range s.agent.pendingBindingRequests {
+		req := &s.agent.pendingBindingRequests[i]
+		if now.Sub(req.timestamp) >= maxBindingRequestTimeout {
+			continue
+		}
+		if req.isUseCandidate {
+			return false
+		}
+		// Exhausting the check budget doesn't invalidate replies already in flight.
+		if immediate {
+			if other := s.agent.pairsByID[req.pairID]; other != nil && other.priority() > pair.priority() {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
 // Leave fallback to the next check round while a higher-priority pair is still in flight.
 func (s *controllingSelector) nominateIfBest(pair *CandidatePair) {
 	if pair.state != CandidatePairStateSucceeded || pair.nominated || s.nominatedPair != nil || s.agent.getSelectedPair() != nil {
@@ -161,7 +187,7 @@ func (s *controllingSelector) nominateIfBest(pair *CandidatePair) {
 	}
 
 	best := s.agent.getBestAvailableCandidatePair()
-	if best == nil || !best.equal(pair) || !s.isNominatable(pair.Local) || !s.isNominatable(pair.Remote) {
+	if best == nil || !best.equal(pair) || !s.canNominate(pair, true) {
 		return
 	}
 
