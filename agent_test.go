@@ -1212,6 +1212,7 @@ func TestHandleInboundAdditionalCases(t *testing.T) {
 		}()
 
 		local := newHostLocal(t)
+		local.conn = &fakenet.MockPacketConn{}
 		remoteConfig := &CandidateHostConfig{Network: "udp", Address: "192.0.2.2", Port: 5555, Component: 1}
 		remoteCandidate, err := NewCandidateHost(remoteConfig)
 		require.NoError(t, err)
@@ -1236,7 +1237,10 @@ func TestHandleInboundAdditionalCases(t *testing.T) {
 		pair := agent.findPair(local, remoteCandidate)
 		require.NotNil(t, pair)
 		require.Equal(t, CandidatePairStateSucceeded, pair.state)
-		require.Empty(t, agent.pendingBindingRequests)
+		require.Len(t, agent.pendingBindingRequests, 1)
+		require.NotEqual(t, transactionID, agent.pendingBindingRequests[0].transactionID)
+		require.True(t, agent.pendingBindingRequests[0].isUseCandidate)
+		require.Nil(t, agent.getSelectedPair())
 	})
 
 	t.Run("Binding request from blocked prflx address is discarded", func(t *testing.T) {

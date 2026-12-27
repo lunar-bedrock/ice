@@ -85,7 +85,7 @@ func (s *controllingSelector) ContactCandidates() {
 			s.checkForAutomaticRenomination()
 		}
 	case s.nominatedPair != nil:
-		s.nominatePair(s.nominatedPair)
+		s.retryNomination()
 	default:
 		p := s.agent.getBestValidCandidatePair()
 		if p != nil && s.isNominatable(p.Local) && s.isNominatable(p.Remote) {
@@ -97,6 +97,15 @@ func (s *controllingSelector) ContactCandidates() {
 			return
 		}
 		s.agent.pingAllCandidates()
+	}
+}
+
+// A nomination sent between ticks may still be within its first round trip at the next tick.
+func (s *controllingSelector) retryNomination() {
+	pair := s.nominatedPair
+	elapsed := time.Since(pair.LastRequestSentAt())
+	if elapsed >= s.agent.checkInterval || elapsed.Seconds() > pair.CurrentRoundTripTime() {
+		s.nominatePair(pair)
 	}
 }
 
@@ -128,7 +137,7 @@ func (s *controllingSelector) nominatePair(pair *CandidatePair) {
 	s.agent.sendBindingRequest(msg, pair.Local, pair.Remote)
 }
 
-func (s *controllingSelector) HandleBindingRequest(message *stun.Message, local, remote Candidate) { //nolint:cyclop
+func (s *controllingSelector) HandleBindingRequest(message *stun.Message, local, remote Candidate) {
 	s.agent.sendBindingSuccess(message, local, remote)
 
 	pair := s.agent.findPair(local, remote)
@@ -141,22 +150,24 @@ func (s *controllingSelector) HandleBindingRequest(message *stun.Message, local,
 	}
 	pair.UpdateRequestReceived()
 
-	if pair.state == CandidatePairStateSucceeded && s.nominatedPair == nil && s.agent.getSelectedPair() == nil {
-		bestPair := s.agent.getBestAvailableCandidatePair()
-		if bestPair == nil {
-			s.log.Tracef("No best pair available")
-		} else if bestPair.equal(pair) && s.isNominatable(pair.Local) && s.isNominatable(pair.Remote) {
-			s.log.Tracef(
-				"The candidate (%s, %s) is the best candidate available, marking it as nominated",
-				pair.Local,
-				pair.Remote,
-			)
-			s.nominatedPair = pair
-			s.nominatePair(pair)
-		}
+	s.nominateIfBest(pair)
+	s.agent.handleBindingRequestWithCustomHandler(message, local, remote, pair)
+}
+
+// Leave fallback to the next check round while a higher-priority pair is still in flight.
+func (s *controllingSelector) nominateIfBest(pair *CandidatePair) {
+	if pair.state != CandidatePairStateSucceeded || pair.nominated || s.nominatedPair != nil || s.agent.getSelectedPair() != nil {
+		return
 	}
 
-	s.agent.handleBindingRequestWithCustomHandler(message, local, remote, pair)
+	best := s.agent.getBestAvailableCandidatePair()
+	if best == nil || !best.equal(pair) || !s.isNominatable(pair.Local) || !s.isNominatable(pair.Remote) {
+		return
+	}
+
+	s.log.Tracef("Nominating the best available pair (%s, %s)", pair.Local, pair.Remote)
+	s.nominatedPair = pair
+	s.nominatePair(pair)
 }
 
 func (a *Agent) handleBindingRequestWithCustomHandler(
@@ -201,27 +212,23 @@ func (s *controllingSelector) HandleSuccessResponse(
 	}
 
 	pair.state = CandidatePairStateSucceeded
+	pair.UpdateRoundTripTime(rtt)
 	s.log.Tracef("Found valid candidate pair: %s", pair)
 
-	// Handle nomination/renomination
-	if pendingRequest.isUseCandidate {
-		selectedPair := s.agent.getSelectedPair()
-
+	switch {
+	case !pendingRequest.isUseCandidate:
+		s.nominateIfBest(pair)
+	case pendingRequest.nominationValue != nil:
 		// Apply a renomination only if its value is newer than the last applied response.
-		// If it's a standard nomination (no value), only set if no pair is selected yet
-		if pendingRequest.nominationValue != nil {
-			if s.lastNomination == nil || *pendingRequest.nominationValue > *s.lastNomination {
-				s.lastNomination = pendingRequest.nominationValue
-				s.log.Infof("Renomination success response received for pair %s (nomination value: %d), switching to this pair",
-					pair, *pendingRequest.nominationValue)
-				s.agent.setSelectedPair(pair)
-			}
-		} else if selectedPair == nil {
+		if s.lastNomination == nil || *pendingRequest.nominationValue > *s.lastNomination {
+			s.lastNomination = pendingRequest.nominationValue
+			s.log.Infof("Renomination success response received for pair %s (nomination value: %d), switching to this pair",
+				pair, *pendingRequest.nominationValue)
 			s.agent.setSelectedPair(pair)
 		}
+	case s.agent.getSelectedPair() == nil:
+		s.agent.setSelectedPair(pair)
 	}
-
-	pair.UpdateRoundTripTime(rtt)
 }
 
 func (s *controllingSelector) PingCandidate(local, remote Candidate) {

@@ -491,6 +491,46 @@ func TestHandleSuccessResponse_AsymmetricDiscarded(t *testing.T) {
 	})
 }
 
+// Overlapping checks and replayed replies must produce only one nomination.
+func TestControllingSelectorDuplicateSuccess(t *testing.T) {
+	agent, err := NewAgent(WithMulticastDNSMode(MulticastDNSModeDisabled), WithRenomination(DefaultNominationValueGenerator()))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, agent.Close()) }()
+	agent.setRole(true)
+	selector := agent.getSelector()
+	local, remote := newHostLocal(t), newHostRemote(t)
+	packets := &mockPacketConnWithCapture{}
+	local.conn = packets
+	pair := agent.addPair(local, remote)
+
+	selector.ContactCandidates()
+	selector.PingCandidate(local, remote)
+	require.Len(t, packets.sentPackets, 2)
+	answer := func(index int, nomination bool) {
+		t.Helper()
+		req := &stun.Message{Raw: packets.sentPackets[index]}
+		require.NoError(t, req.Decode())
+		require.Equal(t, nomination, req.Contains(stun.AttrUseCandidate))
+		response := stun.MustBuild(req, stun.BindingSuccess)
+		selector.HandleSuccessResponse(response, local, remote, remote.addrPort())
+	}
+
+	answer(0, false)
+	require.Len(t, packets.sentPackets, 3)
+	require.False(t, pair.nominated)
+	require.Nil(t, agent.getSelectedPair())
+
+	answer(0, false)
+	answer(1, false)
+	require.Len(t, packets.sentPackets, 3)
+	answer(2, true)
+	answer(2, true)
+	require.Same(t, pair, agent.getSelectedPair())
+	require.True(t, pair.nominated)
+	require.Len(t, packets.sentPackets, 3)
+	require.Empty(t, agent.pendingBindingRequests)
+}
+
 // TestControlledSelector_NoTriggeredCheckAfterConnected verifies that once a pair
 // is in Succeeded state with a selected pair, HandleBindingRequest does NOT send
 // a triggered check (PingCandidate). Before the fix, every inbound Binding Request
