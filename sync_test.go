@@ -6,6 +6,7 @@
 package ice
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
@@ -17,7 +18,9 @@ import (
 
 	"github.com/pion/logging"
 	"github.com/pion/stun/v5"
+	"github.com/pion/transport/v5"
 	"github.com/pion/transport/v5/vnet"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -427,7 +430,7 @@ func newNominationPeer(t *testing.T, router *vnet.Router, ips []string, opts ...
 	return newNominationAgent(t, network, opts...)
 }
 
-func newNominationAgent(t *testing.T, network *vnet.Net, opts ...AgentOption) *Agent {
+func newNominationAgent(t *testing.T, network transport.Net, opts ...AgentOption) *Agent {
 	t.Helper()
 	peer, err := NewAgent(append(opts, WithNet(network), WithMulticastDNSMode(MulticastDNSModeDisabled))...)
 	require.NoError(t, err)
@@ -513,7 +516,6 @@ func TestHostNominationLatency(t *testing.T) {
 
 type renominationPeers struct {
 	router           *vnet.Router
-	replies          *vnet.DelayFilter
 	dialer, listener *Agent
 	local, low, high Candidate
 }
@@ -525,15 +527,15 @@ func startRenominationPeers(t *testing.T, opts ...AgentOption) renominationPeers
 		CIDR: "192.0.2.0/24", MinDelay: 15 * time.Millisecond, LoggerFactory: logging.NewDefaultLoggerFactory(),
 	})
 	require.NoError(t, err)
-	network, err := vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{udpMuxTestPeerIP}})
-	require.NoError(t, err)
-	replies, err := vnet.NewDelayFilter(network)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, replies.Close()) })
-	require.NoError(t, router.AddNet(replies))
 	opts = append(opts, WithRenomination(DefaultNominationValueGenerator()))
-	dialer := newNominationAgent(t, network, opts...)
+	dialer := newNominationPeer(t, router, []string{udpMuxTestPeerIP}, opts...)
 	listener := newNominationPeer(t, router, []string{udpMuxTestIP1, udpMuxTestIP2}, WithICELite(true))
+
+	return startRouteChecks(t, router, dialer, listener)
+}
+
+func startRouteChecks(t *testing.T, router *vnet.Router, dialer, listener *Agent) renominationPeers {
+	t.Helper()
 	require.NoError(t, router.Start())
 	t.Cleanup(func() { require.NoError(t, router.Stop()) })
 	startNominationChecks(t, dialer, listener)
@@ -551,7 +553,7 @@ func startRenominationPeers(t *testing.T, opts ...AgentOption) renominationPeers
 	require.Less(t, low.Priority(), high.Priority())
 
 	return renominationPeers{
-		router: router, replies: replies, dialer: dialer, listener: listener,
+		router: router, dialer: dialer, listener: listener,
 		local: locals[0], low: low, high: high,
 	}
 }
@@ -641,22 +643,109 @@ func TestExplicitNominationFallback(t *testing.T) {
 	}
 }
 
-// A late reply to an explicit nomination must not undo a newer fallback on another route.
-func TestLateExplicitNominationResponse(t *testing.T) {
+// Dropping both the explicit request and the first fallback must leave ordinary retries enabled.
+func TestExplicitNominationFallbackRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		peers := startRenominationPeers(t)
-		<-time.After(10 * time.Millisecond)
-		require.NoError(t, peers.dialer.RenominateCandidate(peers.local, peers.low))
+		var numbered []bool
+		peers.router.AddChunkFilter(func(chunk vnet.Chunk) bool {
+			msg := &stun.Message{Raw: chunk.UserData()}
+			if msg.Decode() != nil || !msg.Contains(stun.AttrUseCandidate) {
+				return true
+			}
+			numbered = append(numbered, msg.Contains(DefaultNominationAttribute))
 
-		// Delay the explicit reply at 40 ms past the fallback round.
-		<-time.After(25 * time.Millisecond)
-		peers.replies.SetDelay(300 * time.Millisecond)
+			return len(numbered) > 2
+		})
+
 		<-time.After(10 * time.Millisecond)
-		peers.replies.SetDelay(0)
-		<-time.After(time.Second)
+		start := time.Now()
+		require.NoError(t, peers.dialer.RenominateCandidate(peers.local, peers.low))
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		require.NoError(t, peers.dialer.AwaitConnect(ctx))
 		synctest.Wait()
+		require.Equal(t, 2*defaultCheckInterval+30*time.Millisecond, time.Since(start))
+		require.Equal(t, []bool{true, false, false}, numbered)
 		peers.requireSelectedRoute(t, peers.high)
 	})
+}
+
+// Delay only the preferred route so slow packets cannot hold up the other route.
+type nominationRouteNet struct {
+	transport.Net
+	delay time.Duration
+}
+
+func (n nominationRouteNet) ListenUDP(network string, addr *net.UDPAddr) (transport.UDPConn, error) {
+	conn, err := n.Net.ListenUDP(network, addr)
+	if err != nil {
+		return nil, err
+	}
+
+	return &nominationRouteConn{UDPConn: conn, delay: n.delay}, nil
+}
+
+type nominationRouteConn struct {
+	transport.UDPConn
+	delay time.Duration
+}
+
+func (c *nominationRouteConn) WriteTo(packet []byte, dst net.Addr) (int, error) {
+	slow := func(addr net.Addr) bool {
+		udpAddr, ok := addr.(*net.UDPAddr)
+
+		return ok && udpAddr.IP.String() == udpMuxTestIP1
+	}
+	if !slow(c.LocalAddr()) && !slow(dst) {
+		return c.UDPConn.WriteTo(packet, dst)
+	}
+
+	data := bytes.Clone(packet)
+	time.AfterFunc(c.delay, func() { _, _ = c.UDPConn.WriteTo(data, dst) })
+
+	return len(packet), nil
+}
+
+// A full peer may defer the explicit nomination until its own slow check succeeds.
+func TestFullICEExplicitNomination(t *testing.T) {
+	for _, rtt := range []time.Duration{240 * time.Millisecond, 300 * time.Millisecond} {
+		t.Run(rtt.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const fastRTT = 20 * time.Millisecond
+				router, err := vnet.NewRouter(&vnet.RouterConfig{
+					CIDR: "192.0.2.0/24", MinDelay: fastRTT / 2, LoggerFactory: logging.NewDefaultLoggerFactory(),
+				})
+				require.NoError(t, err)
+				newPeer := func(ips []string, opts ...AgentOption) *Agent {
+					network, netErr := vnet.NewNet(&vnet.NetConfig{StaticIPs: ips})
+					require.NoError(t, netErr)
+					require.NoError(t, router.AddNet(network))
+
+					return newNominationAgent(t, nominationRouteNet{Net: network, delay: (rtt - fastRTT) / 2}, opts...)
+				}
+				dialer := newPeer([]string{udpMuxTestPeerIP}, WithRenomination(DefaultNominationValueGenerator()))
+				listener := newPeer([]string{udpMuxTestIP1, udpMuxTestIP2})
+				peers := startRouteChecks(t, router, dialer, listener)
+				for _, peer := range []*Agent{dialer, listener} {
+					require.NoError(t, peer.OnConnectionStateChange(func(state ConnectionState) {
+						assert.NotEqual(t, ConnectionStateDisconnected, state)
+						assert.NotEqual(t, ConnectionStateFailed, state)
+					}))
+				}
+				require.Equal(t, udpMuxTestIP1, peers.high.Address())
+
+				<-time.After(10 * time.Millisecond)
+				require.NoError(t, dialer.RenominateCandidate(peers.local, peers.high))
+				<-time.After(time.Second)
+				synctest.Wait()
+				peers.requireSelectedRoute(t, peers.high)
+				<-time.After(35 * time.Second)
+				synctest.Wait()
+				peers.requireSelectedRoute(t, peers.high)
+			})
+		})
+	}
 }
 
 // newNominationRoutes starts a dialer with two answer-only endpoints, lower priority first.
@@ -756,6 +845,7 @@ func TestNominationAfterCheckLimit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				dialer, low, high := newNominationRoutes(t)
+				start := time.Now()
 				<-time.After((defaultMaxBindingRequests + 1) * defaultCheckInterval)
 				synctest.Wait()
 				stats := dialer.GetCandidatePairsStats()
@@ -792,6 +882,7 @@ func TestNominationAfterCheckLimit(t *testing.T) {
 				synctest.Wait()
 				ack := readRouteCheck(t, route, true)
 				ack()
+				require.Equal(t, (defaultMaxBindingRequests+2)*defaultCheckInterval, time.Since(start))
 				selected, err := dialer.GetSelectedCandidatePair()
 				require.NoError(t, err)
 				require.NotNil(t, selected)

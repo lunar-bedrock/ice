@@ -69,10 +69,6 @@ func (s *controllingSelector) isNominatable(c Candidate) bool {
 	return false
 }
 
-func (s *controllingSelector) canNominate(pair *CandidatePair) bool {
-	return pair != nil && s.isNominatable(pair.Local) && s.isNominatable(pair.Remote)
-}
-
 func (s *controllingSelector) ContactCandidates() {
 	switch {
 	case s.agent.getSelectedPair() != nil:
@@ -88,18 +84,11 @@ func (s *controllingSelector) ContactCandidates() {
 
 			s.checkForAutomaticRenomination()
 		}
-	case s.awaitingRenomination():
-		// Reconsider the best valid pair if the explicit request goes unanswered.
-		if s.nominatedPair != nil {
-			s.nominatedPair.nominated = false
-			s.nominatedPair = nil
-		}
-		s.agent.pingAllCandidates()
 	case s.nominatedPair != nil:
 		s.retryNomination()
 	default:
 		p := s.agent.getBestValidCandidatePair()
-		if s.canNominate(p) {
+		if p != nil && s.isNominatable(p.Local) && s.isNominatable(p.Remote) {
 			s.log.Tracef("Nominatable pair found, nominating (%s, %s)", p.Local, p.Remote)
 			p.nominated = true
 			s.nominatedPair = p
@@ -111,51 +100,35 @@ func (s *controllingSelector) ContactCandidates() {
 	}
 }
 
-// Give an explicit nomination one check interval before falling back to ordinary selection.
-func (s *controllingSelector) awaitingRenomination() bool {
-	if s.pendingNomination.Load() != nil {
-		return true
-	}
-	req := s.latestRenomination()
-	if req == nil {
+// An older explicit request must not suppress retries of a newer periodic fallback.
+func (s *controllingSelector) nominationSuperseded(pair *CandidatePair) bool {
+	if !s.agent.enableRenomination {
 		return false
 	}
-
-	wait := s.agent.checkInterval
-	if wait <= 0 {
-		wait = defaultCheckInterval
-	}
-
-	return time.Since(req.timestamp) < wait
-}
-
-// Requests are appended in send order. An ordinary retry belongs to the current nominee.
-func (s *controllingSelector) latestRenomination() *bindingRequest {
-	if !s.agent.enableRenomination {
-		return nil
-	}
-
-	now := time.Now()
 	for i := len(s.agent.pendingBindingRequests) - 1; i >= 0; i-- {
 		req := &s.agent.pendingBindingRequests[i]
-		if now.Sub(req.timestamp) >= maxBindingRequestTimeout {
-			break
-		}
-		if !req.isUseCandidate {
-			continue
-		}
-		// A custom generator can omit the nomination attribute by returning zero.
-		if req.nominationValue != nil || s.nominatedPair == nil || req.pairID != s.nominatedPair.id {
-			return req
+		if req.isUseCandidate {
+			return req.nominationValue != nil || req.pairID != pair.id
 		}
 	}
 
-	return nil
+	return false
 }
 
-// A nomination sent between ticks may still be within its first round trip at the next tick.
 func (s *controllingSelector) retryNomination() {
+	if s.pendingNomination.Load() != nil {
+		return
+	}
+
 	pair := s.nominatedPair
+	if s.nominationSuperseded(pair) {
+		pair.nominated = false
+		s.nominatedPair = nil
+
+		return
+	}
+
+	// A nomination sent between ticks may still be within its first round trip.
 	elapsed := time.Since(pair.LastRequestSentAt())
 	if (s.agent.checkInterval > 0 && elapsed >= s.agent.checkInterval) || elapsed.Seconds() > pair.CurrentRoundTripTime() {
 		s.nominatePair(pair)
@@ -163,16 +136,31 @@ func (s *controllingSelector) retryNomination() {
 }
 
 func (s *controllingSelector) nominatePair(pair *CandidatePair) {
-	var value uint32
-	// Order a different fallback after the explicit request even if its reply arrives late.
-	if req := s.latestRenomination(); req != nil && req.nominationValue != nil && req.pairID != pair.id {
-		value = s.agent.getNominationValue()
+	// The controlling agent MUST include the USE-CANDIDATE attribute in
+	// order to nominate a candidate pair (Section 8.1.1).  The controlled
+	// agent MUST NOT include the USE-CANDIDATE attribute in a Binding
+	// request.
+	attributes := []stun.Setter{
+		stun.BindingRequest,
+		stun.TransactionID,
+		stun.NewUsername(s.agent.remoteUfrag + ":" + s.agent.localUfrag),
+		UseCandidate(),
+		AttrControlling(s.agent.tieBreaker),
+		PriorityAttr(pair.Local.prflxPriority()),
+	}
+	attributes = s.agent.appendPiggybackAttributes(attributes)
+	attributes = append(attributes,
+		stun.NewShortTermIntegrity(s.agent.remotePwd),
+		stun.Fingerprint)
+	msg, err := stun.Build(attributes...)
+	if err != nil {
+		s.log.Errorf("failed to build binding request for nomination: %w", err)
+
+		return
 	}
 
 	s.log.Tracef("Ping STUN (nominate candidate pair) from %s to %s", pair.Local, pair.Remote)
-	if err := s.agent.sendNominationRequest(pair, value); err != nil {
-		s.log.Errorf("Failed to nominate candidate pair: %v", err)
-	}
+	s.agent.sendBindingRequest(msg, pair.Local, pair.Remote)
 }
 
 func (s *controllingSelector) HandleBindingRequest(message *stun.Message, local, remote Candidate) {
@@ -194,7 +182,7 @@ func (s *controllingSelector) HandleBindingRequest(message *stun.Message, local,
 
 // Only the periodic round can fall back while a higher-priority check or nomination is outstanding.
 func (s *controllingSelector) canNominateImmediately(pair *CandidatePair) bool {
-	if !s.canNominate(pair) || s.pendingNomination.Load() != nil {
+	if !s.isNominatable(pair.Local) || !s.isNominatable(pair.Remote) || s.pendingNomination.Load() != nil {
 		return false
 	}
 
