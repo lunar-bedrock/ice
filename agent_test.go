@@ -128,9 +128,14 @@ func (b *blockingWritePacketConn) SetWriteDeadline(time.Time) error {
 }
 
 type blockingMuxedPacketConn struct {
+	muxReaders
 	*blockingWritePacketConn
 	refs       atomic.Int32
 	closeCount atomic.Int32
+}
+
+func (b *blockingMuxedPacketConn) SetWriteDeadline(time.Time) error {
+	return b.blockingWritePacketConn.Close()
 }
 
 func newBlockingMuxedPacketConn() *blockingMuxedPacketConn {
@@ -212,6 +217,9 @@ func TestAgentCloseAbortsBlockedSharedCandidateWrite(t *testing.T) {
 	require.NoError(t, err)
 
 	muxedConn := newBlockingMuxedPacketConn()
+	// A separate mux reference keeps the transport open until after agent shutdown.
+	held := newSharedPacketConn(muxedConn, &muxedConn.refs)
+	defer func() { _ = held.Close() }()
 	localA, err := NewCandidateHost(&CandidateHostConfig{Network: NetworkTypeUDP4.String(), Address: "192.0.2.1", Port: 1, Component: ComponentRTP})
 	require.NoError(t, err)
 	localA.start(agent, newSharedPacketConn(muxedConn, &muxedConn.refs), agent.startedCh)
@@ -258,6 +266,8 @@ func TestAgentCloseAbortsBlockedSharedCandidateWrite(t *testing.T) {
 	}
 
 	require.NoError(t, <-runErr)
+	require.Equal(t, int32(1), muxedConn.refs.Load())
+	require.NoError(t, held.Close())
 	require.Equal(t, int32(0), muxedConn.refs.Load())
 	require.Equal(t, int32(1), muxedConn.closeCount.Load())
 }
@@ -1202,6 +1212,7 @@ func TestHandleInboundAdditionalCases(t *testing.T) {
 		}()
 
 		local := newHostLocal(t)
+		local.conn = &fakenet.MockPacketConn{}
 		remoteConfig := &CandidateHostConfig{Network: "udp", Address: "192.0.2.2", Port: 5555, Component: 1}
 		remoteCandidate, err := NewCandidateHost(remoteConfig)
 		require.NoError(t, err)
@@ -1226,7 +1237,10 @@ func TestHandleInboundAdditionalCases(t *testing.T) {
 		pair := agent.findPair(local, remoteCandidate)
 		require.NotNil(t, pair)
 		require.Equal(t, CandidatePairStateSucceeded, pair.state)
-		require.Empty(t, agent.pendingBindingRequests)
+		require.Len(t, agent.pendingBindingRequests, 1)
+		require.NotEqual(t, transactionID, agent.pendingBindingRequests[0].transactionID)
+		require.True(t, agent.pendingBindingRequests[0].isUseCandidate)
+		require.Nil(t, agent.getSelectedPair())
 	})
 
 	t.Run("Binding request from blocked prflx address is discarded", func(t *testing.T) {
