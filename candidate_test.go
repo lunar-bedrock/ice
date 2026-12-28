@@ -55,19 +55,60 @@ func TestCandidatePriority(t *testing.T) {
 		Candidate    Candidate
 		WantPriority uint32
 	}{
-		{Candidate: &CandidateHost{candidateBase: candidateBase{candidateType: CandidateTypeHost, component: ComponentRTP}}, WantPriority: 2130648831},
 		{Candidate: &CandidateHost{candidateBase: candidateBase{candidateType: CandidateTypeHost, component: ComponentRTP, networkType: NetworkTypeTCP4, extensions: []CandidateExtension{{"tcptype", TCPTypeActive.String()}}}}, WantPriority: 1675566847},
 		{Candidate: &CandidateHost{candidateBase: candidateBase{candidateType: CandidateTypeHost, component: ComponentRTP, networkType: NetworkTypeTCP4, extensions: []CandidateExtension{{"tcptype", TCPTypePassive.String()}}}}, WantPriority: 1671372543},
 		{Candidate: &CandidateHost{candidateBase: candidateBase{candidateType: CandidateTypeHost, component: ComponentRTP, networkType: NetworkTypeTCP4, extensions: []CandidateExtension{{"tcptype", TCPTypeSimultaneousOpen.String()}}}}, WantPriority: 1667178239},
-		{Candidate: &CandidatePeerReflexive{candidateBase: candidateBase{candidateType: CandidateTypePeerReflexive, component: ComponentRTP}}, WantPriority: 1862213375},
+		{Candidate: &CandidatePeerReflexive{candidateBase: candidateBase{candidateType: CandidateTypePeerReflexive, component: ComponentRTP}}, WantPriority: 0x6E7F1EFF},
 		{Candidate: &CandidatePeerReflexive{candidateBase: candidateBase{candidateType: CandidateTypePeerReflexive, component: ComponentRTP, networkType: NetworkTypeTCP6, extensions: []CandidateExtension{{"tcptype", TCPTypeSimultaneousOpen.String()}}}}, WantPriority: 1407133951},
 		{Candidate: &CandidatePeerReflexive{candidateBase: candidateBase{candidateType: CandidateTypePeerReflexive, component: ComponentRTP, networkType: NetworkTypeTCP6, extensions: []CandidateExtension{{"tcptype", TCPTypeActive.String()}}}}, WantPriority: 1402939647},
 		{Candidate: &CandidatePeerReflexive{candidateBase: candidateBase{candidateType: CandidateTypePeerReflexive, component: ComponentRTP, networkType: NetworkTypeTCP6, extensions: []CandidateExtension{{"tcptype", TCPTypePassive.String()}}}}, WantPriority: 1398745343},
-		{Candidate: &CandidateServerReflexive{candidateBase: candidateBase{candidateType: CandidateTypeServerReflexive, component: ComponentRTP}}, WantPriority: 1694441215},
 		{Candidate: &CandidateRelay{candidateBase: candidateBase{candidateType: CandidateTypeRelay, component: ComponentRTP, relayLocalPreference: relayProtocolPreference(udp)}}, WantPriority: 8331007},
 		{Candidate: &CandidateRelay{candidateBase: candidateBase{candidateType: CandidateTypeRelay, component: ComponentRTP, relayLocalPreference: relayProtocolPreference(tcp)}}, WantPriority: 4136703},
 	} {
-		require.Equal(t, test.Candidate.Priority(), test.WantPriority)
+		require.Equal(t, test.WantPriority, test.Candidate.Priority())
+	}
+}
+
+// Binding requests keep the advertised local preference and component (RFC 8445 §7.1.1).
+func TestUDPCandidatePriority(t *testing.T) {
+	host4 := mustCandidateHost(t, &CandidateHostConfig{
+		Network: udp, Address: "192.0.2.1", Port: 5000, Component: ComponentRTP,
+	})
+	host6 := mustCandidateHost(t, &CandidateHostConfig{
+		Network: udp, Address: "2001:db8::1", Port: 5000, Component: ComponentRTP,
+	})
+	srflx := mustCandidateServerReflexive(t, &CandidateServerReflexiveConfig{
+		Network: udp, Address: "203.0.113.1", Port: 5000, Component: ComponentRTP,
+	})
+
+	for _, test := range []struct {
+		candidate Candidate
+		priority  uint32
+		prflx     uint32
+	}{
+		{host4, 0x7E7F1EFF, 0x6E7F1EFF},
+		{host6, 0x7E7F28FF, 0x6E7F28FF},
+		{srflx, 0x647F1EFF, 0x6E7F1EFF},
+	} {
+		advertised, err := UnmarshalCandidate(test.candidate.Marshal())
+		require.NoError(t, err)
+		require.Equal(t, test.priority, test.candidate.Priority())
+		require.Equal(t, test.priority, advertised.Priority())
+		require.Equal(t, test.prflx, test.candidate.prflxPriority())
+	}
+}
+
+func TestUDPPreferenceSaturates(t *testing.T) {
+	host := mustCandidateHost(t, &CandidateHostConfig{
+		Network: udp, Address: "192.0.2.1", Port: 5000, Component: ComponentRTP,
+	})
+	for range 127 {
+		require.True(t, host.lowerLocalPreference())
+	}
+	for range 2 {
+		require.False(t, host.lowerLocalPreference())
+		require.Equal(t, uint32(0x7E001EFF), host.Priority())
+		require.Equal(t, uint32(0x6E001EFF), host.prflxPriority())
 	}
 }
 

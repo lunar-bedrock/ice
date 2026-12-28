@@ -156,13 +156,8 @@ func (c *candidateBase) SetComponent(component uint16) {
 	c.component = component
 }
 
-// LocalPreference returns the local preference for this candidate.
-// In the local preference, the format is (step << 8) | address precedence:
-// the RFC 6724 precedence keeps address families apart, and
-// the step drops when two candidates would collide to separates
-// candidates of the same family.
-// Unlike libwebrtc, the high byte is a counter rather than a network adapter
-// preference, since Pion has no adapter types.
+// LocalPreference combines a decreasing rank with the address precedence.
+// Non-relayed UDP candidates start at libwebrtc's highest network preference and drop a rank on collisions.
 func (c *candidateBase) LocalPreference() uint16 { //nolint:cyclop
 	if c.candidateType == CandidateTypeRelay {
 		otherPref := (maxRelayLocalPreferenceStep-uint16(c.localPreferenceStep))<<8 | c.addressPrecedence()
@@ -246,7 +241,7 @@ func (c *candidateBase) LocalPreference() uint16 { //nolint:cyclop
 }
 
 const (
-	maxLocalPreferenceStep      = 0xFF
+	maxLocalPreferenceStep      = 0x7F
 	maxTCPLocalPreferenceStep   = 0x1F
 	maxRelayLocalPreferenceStep = 0x1F
 )

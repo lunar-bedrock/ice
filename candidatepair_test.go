@@ -26,21 +26,22 @@ func relayCandidate() *CandidateRelay {
 	return &CandidateRelay{candidateBase: candidateBase{candidateType: CandidateTypeRelay, component: ComponentRTP, relayLocalPreference: relayProtocolPreference(udp)}}
 }
 
+// The host rank contributes to every pair, even when the relay has the lower priority.
 func TestCandidatePairPriority(t *testing.T) {
 	for _, test := range []struct {
 		Pair         *CandidatePair
 		WantPriority uint64
 	}{
-		{Pair: newCandidatePair(hostCandidate(), hostCandidate(), false), WantPriority: 9151067050536279807},
-		{Pair: newCandidatePair(hostCandidate(), hostCandidate(), true), WantPriority: 9151067050536279807},
-		{Pair: newCandidatePair(hostCandidate(), prflxCandidate(), true), WantPriority: 7998145546197868288},
-		{Pair: newCandidatePair(hostCandidate(), prflxCandidate(), false), WantPriority: 7998145546197868287},
-		{Pair: newCandidatePair(hostCandidate(), srflxCandidate(), true), WantPriority: 7277569605986361088},
-		{Pair: newCandidatePair(hostCandidate(), srflxCandidate(), false), WantPriority: 7277569605986361087},
-		{Pair: newCandidatePair(hostCandidate(), relayCandidate(), true), WantPriority: 35781406860713728},
-		{Pair: newCandidatePair(hostCandidate(), relayCandidate(), false), WantPriority: 35781406860713727},
+		{Pair: newCandidatePair(hostCandidate(), hostCandidate(), false), WantPriority: 0x7E7F1EFF_7E7F1EFF},
+		{Pair: newCandidatePair(hostCandidate(), hostCandidate(), true), WantPriority: 0x7E7F1EFF_7E7F1EFF},
+		{Pair: newCandidatePair(hostCandidate(), prflxCandidate(), true), WantPriority: 0x6E7F1EFF_8E7F1F00},
+		{Pair: newCandidatePair(hostCandidate(), prflxCandidate(), false), WantPriority: 0x6E7F1EFF_8E7F1EFF},
+		{Pair: newCandidatePair(hostCandidate(), srflxCandidate(), true), WantPriority: 0x647F1EFF_987F1F00},
+		{Pair: newCandidatePair(hostCandidate(), srflxCandidate(), false), WantPriority: 0x647F1EFF_987F1EFF},
+		{Pair: newCandidatePair(hostCandidate(), relayCandidate(), true), WantPriority: 0x007F1EFF_FC7F1F00},
+		{Pair: newCandidatePair(hostCandidate(), relayCandidate(), false), WantPriority: 0x007F1EFF_FC7F1EFF},
 	} {
-		require.Equal(t, test.Pair.priority(), test.WantPriority)
+		require.Equal(t, test.WantPriority, test.Pair.priority())
 	}
 }
 
