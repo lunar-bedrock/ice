@@ -461,7 +461,10 @@ func (c *candidateBase) handleInboundSTUNMessage(buf []byte, srcAddr netip.AddrP
 		return
 	}
 
-	if err := agent.loop.Run(c, func(_ context.Context) {
+	// Handling the message can fail the connection, which closes c and waits for
+	// this receive loop. Stop waiting for the task when that happens. The task owns
+	// msg, so it can outlive this call.
+	if err := agent.loop.RunUntilDone(c, func(_ context.Context) {
 		// nolint: contextcheck
 		agent.handleInbound(msg, c, srcAddr)
 	}); err != nil {

@@ -103,3 +103,43 @@ func TestCloseWithPreStopConcurrentWaits(t *testing.T) {
 
 	assert.Equal(t, int32(1), preStopCalls.Load())
 }
+
+func TestRunUntilDoneStopsWaitingWhenCallbackCancels(t *testing.T) {
+	loop := New(func() {})
+	defer loop.Close()
+
+	escape := make(chan struct{})
+	defer close(escape)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	returned := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(returned)
+		assert.NoError(t, loop.RunUntilDone(ctx, func(context.Context) {
+			cancel()
+			select {
+			case <-returned:
+				close(finished)
+			case <-escape:
+			}
+		}))
+	}()
+
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		assert.FailNow(t, "callback did not finish after canceling its caller")
+	}
+}
+
+func TestRunUntilDoneWaitsForCallback(t *testing.T) {
+	loop := New(func() {})
+	defer loop.Close()
+
+	ran := false
+	assert.NoError(t, loop.RunUntilDone(context.Background(), func(context.Context) { ran = true }))
+	assert.True(t, ran)
+}
