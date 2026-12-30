@@ -19,6 +19,124 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type consentPacketConn struct {
+	localCandidatePacketConn
+	incoming chan []byte
+	closed   chan struct{}
+	remote   net.Addr
+}
+
+func (c *consentPacketConn) ReadFrom(buf []byte) (int, net.Addr, error) {
+	select {
+	case packet := <-c.incoming:
+		return copy(buf, packet), c.remote, nil
+	case <-c.closed:
+		return 0, nil, net.ErrClosed
+	}
+}
+
+func (c *consentPacketConn) Close() error {
+	close(c.closed)
+
+	return c.localCandidatePacketConn.Close()
+}
+
+// Any inbound STUN message that revokes consent on the selected pair fails the
+// connection and closes the candidate whose receive loop delivered the message.
+func TestInboundSTUNClosesReceivingCandidate(t *testing.T) {
+	expireConsent := func(agent *Agent) {
+		agent.getSelectedPair().lastResponseReceivedAt.Store(time.Now().Add(-consentFreshnessTimeout))
+	}
+	for _, tc := range []struct {
+		name string
+		// message runs on the agent loop and returns the message that revokes consent.
+		message func(agent *Agent, bindingRequest func() *stun.Message) *stun.Message
+	}{
+		{"request after consent expired", func(agent *Agent, bindingRequest func() *stun.Message) *stun.Message {
+			expireConsent(agent)
+
+			return bindingRequest()
+		}},
+		{"success response after consent expired", func(agent *Agent, _ func() *stun.Message) *stun.Message {
+			expireConsent(agent)
+
+			return stun.MustBuild(stun.BindingSuccess, stun.TransactionID,
+				stun.NewShortTermIntegrity(testRemotePwd), stun.Fingerprint)
+		}},
+		{"forbidden response", func(agent *Agent, _ func() *stun.Message) *stun.Message {
+			pair := agent.getSelectedPair()
+			ping := stun.MustBuild(stun.BindingRequest, stun.TransactionID)
+			agent.sendBindingRequest(ping, pair.Local, pair.Remote)
+
+			return stun.MustBuild(ping, stun.BindingError, stun.ErrorCodeAttribute{Code: stun.CodeForbidden},
+				stun.NewShortTermIntegrity(testRemotePwd), stun.Fingerprint)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				agent, err := NewAgent(WithMulticastDNSMode(MulticastDNSModeDisabled),
+					WithBindingRequestHandler(func(*stun.Message, Candidate, Candidate, *CandidatePair) bool { return true }))
+				require.NoError(t, err)
+				defer func() { require.NoError(t, agent.GracefulClose()) }()
+
+				failed := make(chan struct{})
+				require.NoError(t, agent.OnConnectionStateChange(func(state ConnectionState) {
+					if state == ConnectionStateFailed {
+						close(failed)
+					}
+				}))
+				localUfrag, localPwd, err := agent.GetLocalUserCredentials()
+				require.NoError(t, err)
+
+				local, remote := newHostLocal(t), newHostRemote(t)
+				socket := &consentPacketConn{
+					localCandidatePacketConn: localCandidatePacketConn{addr: local.addr()},
+					incoming:                 make(chan []byte),
+					closed:                   make(chan struct{}),
+					remote:                   remote.addr(),
+				}
+				require.NoError(t, agent.AddVirtualCandidate(local, socket))
+				_, err = agent.StartAccept(testRemoteUfrag, testRemotePwd)
+				require.NoError(t, err)
+
+				bindingRequest := func() *stun.Message {
+					return stun.MustBuild(stun.BindingRequest, stun.TransactionID,
+						AttrControlling(1), PriorityAttr(remote.Priority()),
+						stun.NewUsername(localUfrag+":"+testRemoteUfrag),
+						stun.NewShortTermIntegrity(localPwd), stun.Fingerprint)
+				}
+				socket.incoming <- bindingRequest().Raw
+				synctest.Wait()
+				require.NotNil(t, agent.getSelectedPair())
+
+				// The fake clock stands still until the message is handled, so the
+				// connectivity timer cannot revoke consent first.
+				var message *stun.Message
+				require.NoError(t, agent.loop.Run(agent.loop, func(context.Context) {
+					message = tc.message(agent, bindingRequest)
+				}))
+				socket.incoming <- message.Raw
+				synctest.Wait()
+
+				select {
+				case <-failed:
+				default:
+					require.FailNow(t, "handling the message did not finish failing the connection")
+				}
+				select {
+				case <-local.context().(*candidateBase).closedCh: //nolint:forcetypeassert
+				default:
+					require.FailNow(t, "the candidate's receive loop is still running")
+				}
+				candidates, err := agent.GetLocalCandidates()
+				require.NoError(t, err)
+				require.Empty(t, candidates)
+				require.Equal(t, int32(1), socket.closeCount.Load())
+			})
+		})
+	}
+}
+
 type deadlineBlockingPacketConn struct {
 	*blockingWritePacketConn
 	writeDeadlineSet  chan struct{}

@@ -80,9 +80,21 @@ func (l *Loop) CloseWithPreStop(preStop func()) {
 	<-l.taskLoopDone
 }
 
-// Run serially executes the submitted callback.
+// Run serially executes the submitted callback and waits for it to return.
 // Blocking tasks must be cancelable by context.
 func (l *Loop) Run(ctx context.Context, t func(context.Context)) error {
+	return l.run(ctx, t, nil)
+}
+
+// RunUntilDone is like Run, but stops waiting for a started callback once ctx is
+// done. Use it when the callback may itself cancel ctx and wait for the caller.
+// The callback still runs to completion, possibly after RunUntilDone returns, so
+// it must not share unsynchronized state with the caller.
+func (l *Loop) RunUntilDone(ctx context.Context, t func(context.Context)) error {
+	return l.run(ctx, t, ctx.Done())
+}
+
+func (l *Loop) run(ctx context.Context, t func(context.Context), stopWaiting <-chan struct{}) error {
 	if err := l.Err(); err != nil {
 		return err
 	}
@@ -93,7 +105,10 @@ func (l *Loop) Run(ctx context.Context, t func(context.Context)) error {
 	case <-l.done:
 		return ErrClosed
 	case l.tasks <- task{t, done}:
-		<-done
+		select {
+		case <-done:
+		case <-stopWaiting:
+		}
 
 		return nil
 	}
